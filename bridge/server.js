@@ -1449,7 +1449,16 @@ const tlsServer = https.createServer({
   }
 });
 
-tlsServer.on('tlsClientError', (err, socket) => log(`TLS error from ${socket.remoteAddress}: ${err.code ?? ''} ${err.message}`));
+tlsServer.on('tlsClientError', (err, socket) => log(`TLS error from ${socket.remoteAddress ?? socket._ccrIp}: ${err.code ?? ''} ${err.message}`));
+// Connections from outside the home network: log how far each got (bytes each way, how long), to tell a
+// blocked path from a broken handshake.
+tlsServer.on('connection', raw => {
+  const ip = raw.remoteAddress;
+  raw._ccrIp = ip;
+  if (isLocal(ip)) return;
+  const t0 = Date.now();
+  raw.on('close', hadError => log(`outside connection ${ip}: ${raw.bytesRead} B in, ${raw.bytesWritten} B out, ${Date.now() - t0} ms${hadError ? ', error' : ''}`));
+});
 
 // Room for a message with a few photos attached (the phone shrinks them first).
 const wss = new WebSocketServer({ noServer: true, maxPayload: 24 << 20 });
