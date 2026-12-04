@@ -18,6 +18,7 @@
 		7DE2DB25E83FD179C76F07C5 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BC02D79DE1BAE68C6D778CE5 /* Assets.xcassets */; };
 		839115A056D8A09B34DDC4DA /* SecurityViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F7516C509A158815E274863 /* SecurityViews.swift */; };
 		89DD1AAF116C5B2D22483BBE /* CCRemoteApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 890F6016F451E3FE61D7A4FA /* CCRemoteApp.swift */; };
+		909F13A211F8697579C7648B /* PinnedConnection.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F0364D4907355408908C36 /* PinnedConnection.swift */; };
 		92D6FACE738A9B543866F52A /* RequestSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = AEE80B1506B14BE0A320C049 /* RequestSheet.swift */; };
 		9601140B23F8038B7D24D94E /* SessionDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 72701CDE2264BBB7CDAB9A06 /* SessionDetailView.swift */; };
 		9E4E17EE723EE24FA2D4CFC9 /* MarkdownView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F438795BF49D8EDF59DF0B5 /* MarkdownView.swift */; };
@@ -51,6 +52,7 @@
 		AEE80B1506B14BE0A320C049 /* RequestSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RequestSheet.swift; sourceTree = "<group>"; };
 		BC02D79DE1BAE68C6D778CE5 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		C4E1AD9917514126031A4DB8 /* SessionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionsView.swift; sourceTree = "<group>"; };
+		D5F0364D4907355408908C36 /* PinnedConnection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PinnedConnection.swift; sourceTree = "<group>"; };
 		E7EECACA8F5807F60C77D570 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -86,6 +88,7 @@
 				3C52F20A043369577F2158E3 /* Models.swift */,
 				1AE0A23BB3453289AC5AED2B /* Notifier.swift */,
 				2D625696D8D07B3832F3C299 /* PairingView.swift */,
+				D5F0364D4907355408908C36 /* PinnedConnection.swift */,
 				178CACC5858F4D524DA93BAD /* Pinning.swift */,
 				AEE80B1506B14BE0A320C049 /* RequestSheet.swift */,
 				5F7516C509A158815E274863 /* SecurityViews.swift */,
@@ -212,6 +215,7 @@
 				3A4F9418220FDBE47AE98CD5 /* Models.swift in Sources */,
 				5B1D4C3C6CCC1583F12CCC82 /* Notifier.swift in Sources */,
 				E9F14E556CBC1AC05EE16866 /* PairingView.swift in Sources */,
+				909F13A211F8697579C7648B /* PinnedConnection.swift in Sources */,
 				AD87405843CDF8F842B1BE13 /* Pinning.swift in Sources */,
 				92D6FACE738A9B543866F52A /* RequestSheet.swift in Sources */,
 				839115A056D8A09B34DDC4DA /* SecurityViews.swift in Sources */,

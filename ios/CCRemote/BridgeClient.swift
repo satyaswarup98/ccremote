@@ -37,10 +37,8 @@ final class BridgeClient {
         guard satisfied, wantConnection, !suspended, previous != nil, connection != .connecting else { return }
         // Replace a live connection only when the phone moved to another network; otherwise only retry a dead one.
         if connection == .connected && previous == kind { return }
-        socket?.cancel(with: .goingAway, reason: nil)
+        socket?.cancel()
         socket = nil
-        session?.invalidateAndCancel()
-        session = nil
         candidateIndex = 0
         retry = 0
         connect()
@@ -160,8 +158,7 @@ final class BridgeClient {
         let isError: Bool
     }
 
-    private var session: URLSession?
-    private var socket: URLSessionWebSocketTask?
+    private var socket: PinnedSocket?
     private var subscribed: String?
     private var retry = 0
     private var wantConnection = false
@@ -258,37 +255,27 @@ final class BridgeClient {
     // MARK: Pairing
 
     func pair(host: String, port: Int, code: String, password: String? = nil) async throws {
-        let delegate = PinningDelegate(expected: nil)
-        let s = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
-        defer { s.finishTasksAndInvalidate() }
-        let base = "https://\(Self.urlHost(host)):\(port)"
-
         // First request only learns the certificate; the proof binds the code to it.
-        var info = URLRequest(url: URL(string: "\(base)/info")!)
-        info.timeoutInterval = 6
-        let (infoData, _) = try await s.data(for: info)
-        guard (try? JSONSerialization.jsonObject(with: infoData) as? [String: Any])?["app"] as? String == "ccremote",
-              let fp = delegate.seenFingerprint else {
+        let info = try await PinnedHTTP.request(host: host, port: port, method: "GET", path: "/info", timeout: 8)
+        guard (try? JSONSerialization.jsonObject(with: info.body) as? [String: Any])?["app"] as? String == "ccremote",
+              let fp = info.fingerprint else {
             throw PairError.message("That address isn't a CC Remote bridge.")
         }
 
-        var req = URLRequest(url: URL(string: "\(base)/pair")!)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 8
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         var body: [String: Any] = [
             "proof": PairingProof.make(code: code, fingerprint: fp),
             "deviceName": UIDevice.current.name,
         ]
         if let password, !password.isEmpty { body["password"] = password }
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, resp) = try await s.data(for: req)
-        let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        // Second request only accepts the same certificate.
+        let resp = try await PinnedHTTP.request(host: host, port: port, method: "POST", path: "/pair",
+                                                json: try JSONSerialization.data(withJSONObject: body),
+                                                expected: fp, timeout: 10)
+        let obj = (try? JSONSerialization.jsonObject(with: resp.body) as? [String: Any]) ?? [:]
         if obj["needPassword"] as? Bool == true {
             throw PairError.needPassword(obj["error"] as? String ?? "This Mac asks for your two-step password.")
         }
-        guard (resp as? HTTPURLResponse)?.statusCode == 200, delegate.seenFingerprint == fp,
-              let token = obj["token"] as? String else {
+        guard resp.status == 200, resp.fingerprint == fp, let token = obj["token"] as? String else {
             throw PairError.message(obj["error"] as? String ?? "Pairing failed.")
         }
         let p = Pairing(host: host, port: port, token: token, fingerprint: fp,
@@ -361,15 +348,20 @@ final class BridgeClient {
         let hosts = candidates(p)
         let host = hosts[candidateIndex % hosts.count]
         connectingHost = host
-        let s = URLSession(configuration: .default, delegate: PinningDelegate(expected: p.fingerprint), delegateQueue: nil)
-        var req = URLRequest(url: URL(string: "wss://\(Self.urlHost(host)):\(p.port)/ws")!)
-        req.setValue("Bearer \(p.token)", forHTTPHeaderField: "Authorization")
-        req.timeoutInterval = 5
-        let task = s.webSocketTask(with: req)
-        session = s
-        socket = task
-        task.resume()
-        receive(task)
+        // Internet (IPv6) addresses get a little longer: mobile data is slower to set up.
+        guard let sock = PinnedSocket(host: host, port: p.port, token: p.token, fingerprint: p.fingerprint,
+                                      timeout: host.contains(":") ? 12 : 6) else { return }
+        sock.onMessage = { [weak self] data in
+            Task { @MainActor in self?.received(data, on: sock) }
+        }
+        sock.onClose = { [weak self] error, code in
+            Task { @MainActor in
+                guard let self, self.socket === sock else { return }
+                self.socketDied(error, closeCode: code)
+            }
+        }
+        socket = sock
+        sock.start()
         send(["t": "fg", "value": true])
         loadNotifications()
         if let subscribed { send(["t": "subscribe", "sessionId": subscribed]) }
@@ -385,10 +377,8 @@ final class BridgeClient {
         setForeground(false)
         suspended = true
         heartbeat?.cancel()
-        socket?.cancel(with: .goingAway, reason: nil)
+        socket?.cancel()
         socket = nil
-        session?.invalidateAndCancel()
-        session = nil
         connection = .disconnected
     }
 
@@ -397,10 +387,8 @@ final class BridgeClient {
         suspended = false
         if socket != nil {
             heartbeat?.cancel()
-            socket?.cancel(with: .goingAway, reason: nil)
+            socket?.cancel()
             socket = nil
-            session?.invalidateAndCancel()
-            session = nil
         }
         candidateIndex = 0
         retry = 0
@@ -413,16 +401,16 @@ final class BridgeClient {
         func claim() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
     }
 
-    private static func ping(_ task: URLSessionWebSocketTask, timeout: Double) async -> Bool {
+    private static func ping(_ task: PinnedSocket, timeout: Double) async -> Bool {
         await withCheckedContinuation { c in
             let once = Once()
-            task.sendPing { error in if once.claim() { c.resume(returning: error == nil) } }
+            task.ping { ok in if once.claim() { c.resume(returning: ok) } }
             DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { if once.claim() { c.resume(returning: false) } }
         }
     }
 
     /// Every 12 s: is the Mac still answering? If not, reconnect instead of sending into a dead connection.
-    private func startHeartbeat(_ task: URLSessionWebSocketTask) {
+    private func startHeartbeat(_ task: PinnedSocket) {
         heartbeat?.cancel()
         heartbeat = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -431,7 +419,7 @@ final class BridgeClient {
                 self.expireStuckMessages()
                 if await Self.ping(task, timeout: 6) { continue }
                 guard self.socket === task else { return }
-                task.cancel(with: .goingAway, reason: nil)
+                task.cancel()
                 self.socketDied(URLError(.networkConnectionLost), closeCode: 0)
                 return
             }
@@ -467,42 +455,27 @@ final class BridgeClient {
 
     func disconnect() {
         wantConnection = false
-        socket?.cancel(with: .goingAway, reason: nil)
+        socket?.cancel()
         socket = nil
-        session?.invalidateAndCancel()
-        session = nil
         connection = .disconnected
     }
 
-    private func receive(_ task: URLSessionWebSocketTask) {
-        task.receive { [weak self] result in
-            Task { @MainActor in
-                guard let self, self.socket === task else { return }
-                switch result {
-                case .success(let message):
-                    if self.connection != .connected {
-                        self.connection = .connected
-                        self.retry = 0
-                        self.candidateIndex = 0
-                        self.startHeartbeat(task)
-                        // Remember which address worked, so it's tried first next time.
-                        if let h = self.connectingHost { self.updateActive { $0.host = h } }
-                    }
-                    if case .string(let text) = message { self.handle(Data(text.utf8)) }
-                    if case .data(let data) = message { self.handle(data) }
-                    self.receive(task)
-                case .failure(let error):
-                    self.socketDied(error, closeCode: task.closeCode.rawValue)
-                }
-            }
+    private func received(_ data: Data, on task: PinnedSocket) {
+        guard socket === task else { return }
+        if connection != .connected {
+            connection = .connected
+            retry = 0
+            candidateIndex = 0
+            startHeartbeat(task)
+            // Remember which address worked, so it's tried first next time.
+            if let h = connectingHost { updateActive { $0.host = h } }
         }
+        handle(data)
     }
 
     private func socketDied(_ error: Error, closeCode: Int) {
         heartbeat?.cancel()
         socket = nil
-        session?.invalidateAndCancel()
-        session = nil
         if closeCode == 4001 {
             connection = .failed("This iPhone was unpaired on the Mac.")
             return
@@ -668,7 +641,7 @@ final class BridgeClient {
     private func send(_ obj: [String: Any]) {
         guard let socket, let data = try? JSONSerialization.data(withJSONObject: obj),
               let text = String(data: data, encoding: .utf8) else { return }
-        socket.send(.string(text)) { _ in }
+        socket.send(text)
     }
 
     // MARK: Commands
@@ -740,7 +713,7 @@ final class BridgeClient {
     func loadRecentDirs() { send(["t": "recentDirs"]) }
     func newSession(cwd: String, text: String) { send(["t": "newSession", "cwd": cwd, "text": text, "target": "vscode"]) }
 
-    static func urlHost(_ host: String) -> String {
+    nonisolated static func urlHost(_ host: String) -> String {
         host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
     }
 }
