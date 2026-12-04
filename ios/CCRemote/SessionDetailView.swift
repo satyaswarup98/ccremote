@@ -176,9 +176,12 @@ struct ChatTranscript: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
                 if items.isEmpty {
-                    Text(session.lastMessage ?? "Loading the conversation…")
-                        .font(.subheadline).foregroundStyle(Theme.secondary).padding(.top, 30)
-                        .frame(maxWidth: .infinity)
+                    if client.itemsLoaded {
+                        Text("No messages yet").font(.subheadline).foregroundStyle(Theme.secondary)
+                            .padding(.top, 30).frame(maxWidth: .infinity)
+                    } else {
+                        ChatLoading()
+                    }
                 }
                 let res = results
                 ForEach(rows) { row in
@@ -205,6 +208,20 @@ struct ChatTranscript: View {
             }
             .padding(.horizontal, 20).padding(.vertical, 16)
         }
+        // Showing the copy from last time while the latest loads.
+        .overlay(alignment: .top) {
+            if !client.itemsLoaded && !items.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.mini)
+                    Text(client.connection == .connected ? "Loading latest…" : "Connecting…").font(.caption.weight(.medium))
+                }
+                .padding(.horizontal, 14).padding(.vertical, 8)
+                .glassEffect(.clear, in: Capsule())
+                .padding(.top, 8)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: client.itemsLoaded)
         .scrollPosition($position)
         .defaultScrollAnchor(.bottom)
         // Follow new replies only while you're at the bottom; scrolling up to read isn't interrupted.
@@ -558,6 +575,59 @@ struct KeyboardDismissToolbar: ViewModifier {
                 Spacer()
                 Button { hideKeyboard() } label: { Image(systemName: "keyboard.chevron.compact.down") }
             }
+        }
+    }
+}
+
+/// First load of a chat: a spinner, what it's waiting for, and placeholder bubbles.
+struct ChatLoading: View {
+    @Environment(BridgeClient.self) private var client
+    @State private var slow = false
+    @State private var pulse = false
+
+    var body: some View {
+        VStack(spacing: 18) {
+            VStack(spacing: 10) {
+                ProgressView().controlSize(.large).tint(Theme.accent)
+                Text(client.connection == .connected ? "Loading the conversation…" : "Connecting to \(client.pairing?.macName ?? "the Mac")…")
+                    .font(.subheadline.weight(.medium))
+                if slow {
+                    Text("Taking a while on this network. It keeps trying.")
+                        .font(.caption).foregroundStyle(Theme.secondary)
+                }
+            }
+            .padding(.top, 24)
+            VStack(spacing: 12) {
+                placeholder(width: 0.55, trailing: true)
+                placeholder(width: 0.85, trailing: false, lines: 3)
+                placeholder(width: 0.4, trailing: true)
+                placeholder(width: 0.75, trailing: false, lines: 2)
+            }
+            .opacity(pulse ? 0.35 : 0.8)
+            .animation(.easeInOut(duration: 0.9).repeatForever(), value: pulse)
+        }
+        .frame(maxWidth: .infinity)
+        .onAppear { pulse = true }
+        .task {
+            try? await Task.sleep(for: .seconds(5))
+            slow = true
+        }
+    }
+
+    private func placeholder(width: CGFloat, trailing: Bool, lines: Int = 1) -> some View {
+        HStack {
+            if trailing { Spacer(minLength: 0) }
+            VStack(alignment: .leading, spacing: 7) {
+                ForEach(0..<lines, id: \.self) { i in
+                    Capsule().fill(Theme.text.opacity(0.14))
+                        .frame(height: 10)
+                        .frame(maxWidth: i == lines - 1 && lines > 1 ? 160 : .infinity)
+                }
+            }
+            .padding(14)
+            .containerRelativeFrame(.horizontal) { w, _ in w * width - 40 }
+            .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Theme.text.opacity(trailing ? 0.08 : 0.05)))
+            if !trailing { Spacer(minLength: 0) }
         }
     }
 }

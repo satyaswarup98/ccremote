@@ -9,6 +9,19 @@ struct SessionsView: View {
     @State private var activeRequest: PendingRequest?
 
     private var active: [SessionInfo] { client.sessions.filter { $0.status != .ended } }
+    @State private var expanded: Set<String> = []
+
+    // Chats in the same folder share one card; groups are ordered by their most recent chat.
+    private var groups: [SessionGroup] {
+        var order: [String] = []
+        var byFolder: [String: [SessionInfo]] = [:]
+        for s in active {
+            let key = s.cwd ?? s.project
+            if byFolder[key] == nil { order.append(key) }
+            byFolder[key, default: []].append(s)
+        }
+        return order.map { SessionGroup(key: $0, sessions: byFolder[$0]!.sorted { $0.updatedAt > $1.updatedAt }) }
+    }
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -24,8 +37,16 @@ struct SessionsView: View {
                     }
                     section("SESSIONS")
                     if active.isEmpty { emptyState }
-                    ForEach(active) { s in
-                        NavigationLink(value: s.id) { SessionRow(session: s) }.buttonStyle(.plain)
+                    ForEach(groups) { g in
+                        if g.sessions.count == 1 {
+                            NavigationLink(value: g.latest.id) { SessionRow(session: g.latest) }.buttonStyle(.plain)
+                        } else {
+                            SessionGroupCard(group: g, expanded: Binding(
+                                get: { expanded.contains(g.key) },
+                                set: { open in
+                                    withAnimation(.snappy) { if open { expanded.insert(g.key) } else { expanded.remove(g.key) } }
+                                }))
+                        }
                     }
                 }
                 .padding(.horizontal, 20)
@@ -174,10 +195,125 @@ struct PendingRow: View {
     }
 }
 
+struct SessionGroup: Identifiable {
+    let key: String
+    let sessions: [SessionInfo]
+    var id: String { key }
+    var latest: SessionInfo { sessions[0] }
+}
+
+/// Several chats in one folder. Tapping the card opens the most recent chat; "N chats" opens the
+/// list of the others to pick from.
+struct SessionGroupCard: View {
+    let group: SessionGroup
+    @Binding var expanded: Bool
+
+    private var others: [SessionInfo] { Array(group.sessions.dropFirst()) }
+    private var working: Int { group.sessions.filter { $0.status == .working }.count }
+    private var needYou: Int { group.sessions.filter { $0.status.needsYou }.count }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            ZStack(alignment: .top) {
+                // A second card peeking out underneath while it's closed: there's more in here.
+                if !expanded {
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .fill(Theme.text.opacity(0.06))
+                        .padding(.horizontal, 14)
+                        .offset(y: 9)
+                }
+                VStack(spacing: 0) {
+                    NavigationLink(value: group.latest.id) {
+                        SessionRowContent(session: group.latest)
+                            .padding(20)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    Divider().overlay(Theme.text.opacity(0.08)).padding(.horizontal, 20)
+                    Button { expanded.toggle() } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "square.stack.3d.up.fill").foregroundStyle(Theme.accent)
+                            Text("\(group.sessions.count) chats in \(group.latest.project)")
+                                .font(.subheadline.weight(.semibold))
+                            if needYou > 0 { badge("\(needYou) need\(needYou == 1 ? "s" : "") you", Theme.accent) }
+                            else if working > 0 { badge("\(working) working", Theme.blue) }
+                            Spacer()
+                            Image(systemName: "chevron.down")
+                                .font(.subheadline.weight(.semibold))
+                                .rotationEffect(.degrees(expanded ? 180 : 0))
+                                .foregroundStyle(Theme.secondary)
+                        }
+                        .padding(.horizontal, 20).padding(.vertical, 14)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .glassPanel()
+            }
+            .padding(.bottom, expanded ? 0 : 9)
+
+            if expanded {
+                VStack(spacing: 8) {
+                    ForEach(others) { s in
+                        NavigationLink(value: s.id) { CompactSessionRow(session: s) }.buttonStyle(.plain)
+                    }
+                }
+                .padding(.leading, 16)
+                .overlay(alignment: .leading) {
+                    Capsule().fill(Theme.accent.opacity(0.35)).frame(width: 3).padding(.vertical, 6)
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+    }
+
+    private func badge(_ text: String, _ color: Color) -> some View {
+        Text(text).font(.caption2.weight(.semibold)).foregroundStyle(color)
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .background(Capsule().fill(color.opacity(0.18)))
+    }
+}
+
+/// One of the other chats in an open folder group: one line of title, one of status.
+struct CompactSessionRow: View {
+    let session: SessionInfo
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(session.displayTitle).font(.subheadline.weight(.semibold)).lineLimit(1)
+                Spacer()
+                StatusPill(status: session.status, compact: true)
+            }
+            HStack {
+                if let a = session.activity, session.status == .working {
+                    Label(a, systemImage: "gearshape.2").font(.caption.monospaced()).foregroundStyle(Theme.blue).lineLimit(1)
+                } else if let m = session.lastMessage {
+                    Text(m).font(.caption).foregroundStyle(Theme.secondary).lineLimit(1)
+                }
+                Spacer()
+                if session.queued > 0 {
+                    Label("\(session.queued)", systemImage: "tray.full").font(.caption2).foregroundStyle(Theme.amber)
+                }
+                Text(session.updatedDate, style: .relative).font(.caption2).foregroundStyle(Theme.secondary)
+            }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassPanel(cornerRadius: 18, interactive: true)
+    }
+}
+
 struct SessionRow: View {
     let session: SessionInfo
     var body: some View {
-        Card {
+        Card { SessionRowContent(session: session) }
+    }
+}
+
+struct SessionRowContent: View {
+    let session: SessionInfo
+    var body: some View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .firstTextBaseline) {
                     Text(session.project).font(.headline)
@@ -200,9 +336,7 @@ struct SessionRow: View {
                     Text(session.updatedDate, style: .relative).font(.caption2).foregroundStyle(Theme.secondary)
                 }
             }
-        }
     }
-
 }
 
 struct NotificationsView: View {

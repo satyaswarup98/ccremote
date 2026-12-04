@@ -71,6 +71,9 @@ final class BridgeClient {
     private(set) var connection: Connection = .disconnected
     private(set) var state: BridgeState?
     private(set) var items: [TranscriptItem] = []
+    /// False until the Mac has sent the open chat's history (the last copy is shown meanwhile).
+    private(set) var itemsLoaded = false
+    private var itemCache: [String: [TranscriptItem]] = [:]
     private(set) var screen: String = ""
     private(set) var recentDirs: [String] = []
     private(set) var notifications: [NotificationItem] = []
@@ -309,6 +312,7 @@ final class BridgeClient {
         seenPending = []
         notifications = []
         passwordPrompt = nil
+        itemCache = [:]
         connect()
     }
 
@@ -583,12 +587,13 @@ final class BridgeClient {
             passwordReply = nil
         case "items":
             guard let m = try? dec.decode(ItemsMsg.self, from: data), m.sessionId == subscribed else { return }
-            if m.reset { items = m.items } else {
+            if m.reset { items = m.items; itemsLoaded = true } else {
                 let known = Set(items.map(\.id))
                 items.append(contentsOf: m.items.filter { !known.contains($0.id) })
             }
             reconcileOutgoing(with: m.items, sessionId: m.sessionId)
             if items.count > 500 { items.removeFirst(items.count - 500) }
+            itemCache[m.sessionId] = items
         case "screen":
             guard let m = try? dec.decode(ScreenMsg.self, from: data), m.sessionId == subscribed else { return }
             screen = m.text
@@ -671,7 +676,9 @@ final class BridgeClient {
     func setForeground(_ fg: Bool) { send(["t": "fg", "value": fg]) }
 
     func subscribe(_ sessionId: String) {
-        if subscribed != sessionId { items = []; screen = "" }
+        // Show the copy from last time straight away; the Mac's fresh history replaces it.
+        if subscribed != sessionId { items = itemCache[sessionId] ?? []; screen = "" }
+        itemsLoaded = false
         subscribed = sessionId
         send(["t": "subscribe", "sessionId": sessionId])
     }
