@@ -128,6 +128,11 @@ struct TranscriptItem: Decodable, Identifiable, Hashable {
     let toolUseId: String?
     let isError: Bool?
     let fromPhone: Bool?
+    let ts: String?
+
+    private static let isoFrac: ISO8601DateFormatter = { let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f }()
+    private static let iso = ISO8601DateFormatter()
+    var date: Date? { ts.flatMap { Self.isoFrac.date(from: $0) ?? Self.iso.date(from: $0) } }
 }
 
 struct BridgeAddress: Decodable, Hashable {

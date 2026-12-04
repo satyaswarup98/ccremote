@@ -203,6 +203,8 @@ async function install() {
     <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
   <key>RunAtLoad</key><true/>
+  <!-- Keep Claude turns started from the phone running when the bridge restarts. -->
+  <key>AbandonProcessGroup</key><true/>
   <key>KeepAlive</key><true/>
   <key>StandardOutPath</key><string>${path.join(STATE_DIR, 'launchd.out.log')}</string>
   <key>StandardErrorPath</key><string>${path.join(STATE_DIR, 'launchd.err.log')}</string>

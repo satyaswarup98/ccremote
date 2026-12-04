@@ -145,48 +145,90 @@ struct ChatTranscript: View {
     let items: [TranscriptItem]
     let session: SessionInfo
     @Environment(BridgeClient.self) private var client
+    @State private var position = ScrollPosition(edge: .bottom)
+    @State private var nearBottom = true
 
     private var results: [String: TranscriptItem] {
         Dictionary(items.filter { $0.kind == "result" }.compactMap { i in i.toolUseId.map { ($0, i) } }, uniquingKeysWith: { a, _ in a })
     }
 
+    private enum Row: Identifiable {
+        case item(TranscriptItem)
+        case outgoing(BridgeClient.Outgoing)
+        var id: String { switch self { case .item(let i): "i-\(i.id)"; case .outgoing(let o): "o-\(o.id)" } }
+    }
+
+    // Your messages that aren't in the chat yet sit where you sent them, so Claude's reply comes after them.
+    private var rows: [Row] {
+        var pending = client.outgoing(for: session.id).sorted { $0.at < $1.at }
+        var out: [Row] = []
+        for item in items where item.kind != "result" {
+            if let d = item.date {
+                while let first = pending.first, first.at <= d { out.append(.outgoing(first)); pending.removeFirst() }
+            }
+            out.append(.item(item))
+        }
+        out.append(contentsOf: pending.map { .outgoing($0) })
+        return out
+    }
+
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
-                    if items.isEmpty {
-                        Text(session.lastMessage ?? "Waiting for activity…")
-                            .font(.subheadline).foregroundStyle(Theme.secondary).padding(.top, 30)
-                            .frame(maxWidth: .infinity)
-                    }
-                    let res = results
-                    ForEach(items.filter { $0.kind != "result" }) { item in
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 14) {
+                if items.isEmpty {
+                    Text(session.lastMessage ?? "Loading the conversation…")
+                        .font(.subheadline).foregroundStyle(Theme.secondary).padding(.top, 30)
+                        .frame(maxWidth: .infinity)
+                }
+                let res = results
+                ForEach(rows) { row in
+                    switch row {
+                    case .item(let item):
                         switch item.kind {
                         case "user": UserBubble(text: item.text ?? "", fromPhone: item.fromPhone ?? false)
                         case "assistant": AssistantBlock(text: item.text ?? "", showActions: true)
                         case "tool": ToolRow(item: item, result: item.toolUseId.flatMap { res[$0] })
                         default: EmptyView()
                         }
-                    }
-                    ForEach(client.outgoing(for: session.id)) { o in
+                    case .outgoing(let o):
                         OutgoingBubble(item: o)
                     }
-                    if session.status == .working {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text(session.activity ?? "Working…").font(.caption.monospaced()).foregroundStyle(Theme.secondary).lineLimit(1)
-                        }
-                        .padding(.leading, 4)
-                    }
-                    Color.clear.frame(height: 1).id("bottom")
                 }
-                .padding(.horizontal, 20).padding(.vertical, 16)
+                if session.status == .working {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(session.activity ?? "Working…").font(.caption.monospaced()).foregroundStyle(Theme.secondary).lineLimit(1)
+                    }
+                    .padding(.leading, 4)
+                }
+                Color.clear.frame(height: 1)
             }
-            .defaultScrollAnchor(.bottom)
-            .scrollDismissesKeyboard(.interactively)
-            .onTapGesture { hideKeyboard() }
-            .onChange(of: items.count) { _, _ in withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
-            .onChange(of: client.outgoing.count) { _, _ in withAnimation { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .padding(.horizontal, 20).padding(.vertical, 16)
+        }
+        .scrollPosition($position)
+        .defaultScrollAnchor(.bottom)
+        // Follow new replies only while you're at the bottom; scrolling up to read isn't interrupted.
+        .onScrollGeometryChange(for: Bool.self) { g in
+            g.contentOffset.y + g.containerSize.height >= g.contentSize.height - 140
+        } action: { _, isNear in nearBottom = isNear }
+        .scrollDismissesKeyboard(.interactively)
+        .onTapGesture { hideKeyboard() }
+        .onChange(of: items.count) { old, new in
+            // First load of a chat (or a reload): always land at the bottom, after the layout settles.
+            if old == 0 || new < old { jumpToBottom(settle: true) } else if nearBottom { jumpToBottom() }
+        }
+        .onChange(of: items.last?.text) { _, _ in if nearBottom { jumpToBottom() } }
+        .onChange(of: client.outgoing(for: session.id).count) { _, _ in jumpToBottom() }
+        .onChange(of: session.status) { _, _ in if nearBottom { jumpToBottom() } }
+        .onAppear { jumpToBottom(settle: true) }
+    }
+
+    private func jumpToBottom(settle: Bool = false) {
+        withAnimation(.snappy) { position.scrollTo(edge: .bottom) }
+        guard settle else { return }
+        // Long chats lay out in stages; repeat once things have measured.
+        for delay in [0.15, 0.45] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { position.scrollTo(edge: .bottom) }
         }
     }
 }
@@ -439,9 +481,9 @@ struct Composer: View {
         if session.status == .ended { return "Session ended" }
         if session.holdingForPhone { return "Reply to Claude…" }
         if session.hasMirror { return "Type into the terminal…" }
+        if session.status == .working { return "Message Claude (it reads it at its next step)…" }
         if session.entrypoint == "phone" { return "Message Claude…" }
         if session.isVSCode { return "Message Claude (sent into VS Code)…" }
-        if session.status == .working { return "Queue a message for when Claude stops…" }
         return "Message Claude…"
     }
 

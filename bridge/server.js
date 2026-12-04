@@ -5,7 +5,7 @@ import os from 'node:os';
 import http from 'node:http';
 import https from 'node:https';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
 import { WebSocketServer } from 'ws';
 import {
   STATE_DIR, TLS_DIR, DEVICES_FILE, LOG_FILE, LOCAL_PORT,
@@ -280,6 +280,17 @@ function scanRegistry() {
 }
 setInterval(scanRegistry, 4000);
 
+setInterval(() => {
+  let changed = false;
+  for (const s of sessions.values()) {
+    if (s.phone && !running.has(s.id) && s.status === 'working' && Date.now() - (s.lastHookAt ?? 0) > 20e3) {
+      s.status = 'idle'; s.activity = null; changed = true;
+      if (drainQueued(s)) continue;
+    }
+  }
+  if (changed) broadcastState();
+}, 5000);
+
 // A session started from the phone can stop at Claude Code's first-run screens before any hook runs
 // (Claude has never run in Terminal on that Mac, or never in that folder). Watch its screen and:
 //   theme picker   -> accept the default (only colours)
@@ -509,11 +520,15 @@ async function handleHook(ev, headers, abort) {
     }
 
     case 'PostToolUse':
-    case 'PostToolUseFailure':
+    case 'PostToolUseFailure': {
       s.status = 'working';
       s.activity = 'Thinking…';
       broadcastState();
-      return null;
+      // A message queued while Claude works reaches it at the next step, not only when the whole turn ends.
+      const waiting = takeQueued(s);
+      if (!waiting) return null;
+      return { hookSpecificOutput: { hookEventName: kind, additionalContext: `${PHONE_PREFIX}\n\n${waiting}` } };
+    }
 
     case 'PermissionRequest': {
       // Claude's multiple-choice questions can arrive as a permission request. Show them as a
@@ -584,12 +599,8 @@ async function handleHook(ev, headers, abort) {
       s.status = 'idle';
       s.activity = null;
       if (ev.last_assistant_message) s.lastMessage = String(ev.last_assistant_message).slice(0, 4000);
-      const q = queued.get(s.id);
-      if (q?.length) {
-        const text = q.shift();
-        broadcastState();
-        return phoneMessageOutput(text);
-      }
+      const waiting = takeQueued(s);
+      if (waiting) return phoneMessageOutput(waiting);
       broadcastState();
       s.idlePinged = true;
       // tmux sessions take phone messages as real keystrokes, and a headless first turn must end so it
@@ -620,6 +631,25 @@ async function handleHook(ev, headers, abort) {
     default:
       return null;
   }
+}
+
+// Queued phone messages remember how to tell the phone they've been delivered.
+function queueMessage(s, text, report = null) {
+  const q = queued.get(s.id) ?? [];
+  q.push({ text, report });
+  queued.set(s.id, q);
+  broadcastState();
+}
+
+// Takes every queued message for a session, tells each phone it's been delivered, returns the joined text.
+function takeQueued(s) {
+  const q = queued.get(s.id);
+  if (!q?.length) return null;
+  queued.delete(s.id);
+  for (const item of q) if (typeof item === 'object') item.report?.('sent');
+  broadcastState();
+  log(`delivered ${q.length} queued phone message(s) to ${s.project}`);
+  return q.map(item => (typeof item === 'string' ? item : item.text)).join('\n\n');
 }
 
 function phoneMessageOutput(text) {
@@ -908,10 +938,10 @@ async function onPhoneMessage(ws, c, m) {
         }
         if (!m.clientId && note) toast(ws, note, status === 'failed' ? 'error' : 'info');
       };
-      const enqueue = note => { const q = queued.get(s.id) ?? []; q.push(text); queued.set(s.id, q); broadcastState(); report('queued', note); };
+      const enqueue = note => { queueMessage(s, text, report); report('queued', note); };
       const hold = [...pending.values()].find(p => p.info.sessionId === s.id && p.info.kind === 'stop');
       if (s.phone && !hold) {
-        if (running.has(s.id)) return enqueue('Claude gets it as soon as this step finishes.');
+        if (running.has(s.id)) return enqueue("Claude is still working on this chat. It gets your message at its next step.");
         runPhoneTurn(ws, { cwd: s.rootDir ?? s.cwd, text, resumeId: s.id, permissionMode: s.permissionMode });
         s.status = 'working'; s.activity = 'Thinking…'; s.lastPrompt = text.slice(0, 500); broadcastState();
         return report('sent');
@@ -995,10 +1025,7 @@ async function sendToVSCode(ws, s, text, { queueOnFail = false, report = null } 
   const failed = msg => {
     log(`vscode send not done for ${s.project}: ${msg.slice(0, 120)}`);
     if (!queueOnFail) return report('failed', msg);
-    const q = queued.get(s.id) ?? [];
-    q.push(text);
-    queued.set(s.id, q);
-    broadcastState();
+    queueMessage(s, text, report);
     return report('queued', `${msg} Queued instead: Claude gets it the next time it stops in this session.`);
   };
   if (vscodeSends.has(s.id)) return report('failed', 'Still sending the previous message to this session. Try again in a moment.');
@@ -1088,6 +1115,31 @@ const running = new Map();   // sessionId -> child process of the turn in progre
 const HANDS_FREE_MODES = new Set(['auto', 'acceptEdits', 'bypassPermissions', 'dontAsk']);
 const handsFreeMode = mode => (HANDS_FREE_MODES.has(mode) ? mode : 'auto');
 
+// After a bridge restart, background turns started earlier may still be running. Find them (by their
+// `claude -p … --resume <id>` command line) and keep those sessions marked busy until they exit, so a new
+// phone message is queued for them instead of starting a second Claude on the same chat.
+function adoptRunningTurns() {
+  execFile('/bin/ps', ['-axo', 'pid=,command='], { maxBuffer: 4 << 20 }, (err, out) => {
+    if (err) return;
+    for (const line of out.split('\n')) {
+      const m = /^\s*(\d+)\s+(.*\bclaude\b.*\s-p\s.*)$/.exec(line);
+      const id = m && /--resume\s+([0-9a-f-]{36})/.exec(m[2])?.[1];
+      if (!id || /--fork-session/.test(m[2]) || running.has(id)) continue;
+      const pid = Number(m[1]);
+      running.set(id, null);
+      log(`background turn still running for ${id.slice(0, 8)} (pid ${pid})`);
+      const t = setInterval(() => {
+        if (pidAlive(pid)) return;
+        clearInterval(t);
+        running.delete(id);
+        const s = sessions.get(id);
+        if (s) { s.status = 'idle'; s.activity = null; broadcastState(); if (!drainQueued(s)) broadcastState(); }
+      }, 3000);
+    }
+  });
+}
+setTimeout(adoptRunningTurns, 1500);
+
 function runPhoneTurn(ws, { cwd, text, resumeId = null, title = null, fork = false, permissionMode = null }) {
   const bin = findClaudeBinary();
   if (!bin) return toast(ws, 'Could not find the claude program on the Mac.', 'error');
@@ -1097,7 +1149,8 @@ function runPhoneTurn(ws, { cwd, text, resumeId = null, title = null, fork = fal
   const mode = handsFreeMode(permissionMode);
   const args = ['-p', '--permission-mode', mode,
     ...(resumeId ? ['--resume', resumeId] : []), ...(fork ? ['--fork-session'] : []), text];
-  const child = spawn(bin, args, { cwd, stdio: 'ignore', env: { ...process.env, ...claudeEnvFromVSCode(), CCR_ORIGIN: origin } });
+  // Own process group, so restarting the bridge (launchd) doesn't kill a turn that's in progress.
+  const child = spawn(bin, args, { cwd, stdio: 'ignore', detached: true, env: { ...process.env, ...claudeEnvFromVSCode(), CCR_ORIGIN: origin } });
   if (resumeId && !fork) running.set(resumeId, child);
   log(`phone ${resumeId ? 'continued' : 'started'} a session in ${cwd} (pid ${child.pid}, ${mode} mode)`);
   child.on('error', e => { launches.delete(origin); toast(ws, `Couldn't start Claude: ${e.message}`, 'error'); });
@@ -1108,9 +1161,21 @@ function runPhoneTurn(ws, { cwd, text, resumeId = null, title = null, fork = fal
     if (!id) return toast(ws, `Claude stopped before the session started (exit ${code}).`, 'error');
     const s = sessions.get(id);
     if (s) { s.status = 'idle'; s.activity = null; broadcastState(); }
+    if (s && drainQueued(s, ws)) return;
     notifyPhone({ kind: 'done', sessionId: id, project: path.basename(cwd), summary: (s?.lastMessage ?? 'Claude finished.').slice(0, 300) });
   });
   return child;
+}
+
+// A phone-run session whose turn has ended but still has queued messages: run them as the next turn.
+function drainQueued(s, ws = null) {
+  if (!s.phone || running.has(s.id) || !queued.get(s.id)?.length) return false;
+  const text = takeQueued(s);
+  const socket = ws?.readyState === 1 ? ws : [...clients.keys()].find(w => w.readyState === 1) ?? { readyState: 3, send() {} };
+  runPhoneTurn(socket, { cwd: s.rootDir ?? s.cwd, text, resumeId: s.id, permissionMode: s.permissionMode });
+  s.status = 'working'; s.activity = 'Thinking…'; s.lastPrompt = text.slice(0, 500);
+  broadcastState();
+  return true;
 }
 
 function newVSCodeChat(ws, cwd, text) {
