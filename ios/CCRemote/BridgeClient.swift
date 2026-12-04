@@ -16,6 +16,7 @@ final class BridgeClient {
         let saved = PairingStore.load()
         pairings = saved.items
         activeId = saved.active
+        outgoing = Self.loadOutgoing()
         // Moving between Wi-Fi and mobile data kills the socket; reconnect right away on the new network.
         pathMonitor.pathUpdateHandler = { [weak self] path in
             let kind = path.usesInterfaceType(.wifi) ? "wifi" : path.usesInterfaceType(.cellular) ? "cellular" : "other"
@@ -67,14 +68,41 @@ final class BridgeClient {
     // Messages sent from this phone, shown straight away and updated as the Mac reports back.
     private(set) var outgoing: [Outgoing] = []
 
-    struct Outgoing: Identifiable, Equatable {
-        enum Status: String { case sending, sent, queued, failed }
+    struct Outgoing: Identifiable, Equatable, Codable {
+        enum Status: String, Codable { case sending, sent, queued, failed }
         let id: String
         let sessionId: String
         let text: String
         var status: Status
         var note: String?
         var images: [Data] = []
+        var at = Date()
+    }
+
+    // Messages are kept on the phone until they show up in the chat, so closing the app never loses one.
+    private static var outgoingFile: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("outgoing-messages.json")
+    }
+
+    private func saveOutgoing() {
+        let keep = outgoing.filter { Date().timeIntervalSince($0.at) < 7 * 86400 }.suffix(50)
+        if let data = try? JSONEncoder().encode(Array(keep)) {
+            try? data.write(to: Self.outgoingFile, options: [.atomic, .completeFileProtection])
+        }
+    }
+
+    private static func loadOutgoing() -> [Outgoing] {
+        guard let data = try? Data(contentsOf: outgoingFile),
+              var items = try? JSONDecoder().decode([Outgoing].self, from: data) else { return [] }
+        items = items.filter { Date().timeIntervalSince($0.at) < 7 * 86400 }
+        // Still "sending" from before the app was closed: we can't know whether it arrived.
+        for i in items.indices where items[i].status == .sending {
+            items[i].status = .failed
+            items[i].note = "Not confirmed: the app was closed before the Mac answered. Check the chat on the Mac, or retry."
+        }
+        return items
     }
 
     func outgoing(for sessionId: String) -> [Outgoing] { outgoing.filter { $0.sessionId == sessionId } }
@@ -83,12 +111,13 @@ final class BridgeClient {
         guard let i = outgoing.firstIndex(where: { $0.id == o.id }) else { return }
         outgoing[i].status = .sending
         outgoing[i].note = nil
+        saveOutgoing()
         var m: [String: Any] = ["t": "send", "sessionId": o.sessionId, "text": o.text, "mode": "auto", "clientId": o.id]
         if !o.images.isEmpty { m["images"] = o.images.map { $0.base64EncodedString() } }
         send(m)
     }
 
-    func dismissOutgoing(_ o: Outgoing) { outgoing.removeAll { $0.id == o.id } }
+    func dismissOutgoing(_ o: Outgoing) { outgoing.removeAll { $0.id == o.id }; saveOutgoing() }
 
     private static func norm(_ t: String) -> String {
         t.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
@@ -98,9 +127,11 @@ final class BridgeClient {
     private func reconcileOutgoing(with newItems: [TranscriptItem], sessionId: String) {
         let arrived = newItems.filter { $0.kind == "user" }.map { Self.norm($0.text ?? "") }
         guard !arrived.isEmpty else { return }
+        let before = outgoing.count
         outgoing.removeAll { o in
-            o.sessionId == sessionId && o.status != .failed && arrived.contains { $0.contains(Self.norm(o.text).prefix(200)) }
+            o.sessionId == sessionId && arrived.contains { $0.contains(Self.norm(o.text).prefix(200)) }
         }
+        if outgoing.count != before { saveOutgoing() }
     }
     private(set) var notificationsSeenAt: Double = 0
     var hasUnreadNotifications: Bool { (notifications.first?.at ?? 0) > notificationsSeenAt }
@@ -352,6 +383,7 @@ final class BridgeClient {
                   let i = outgoing.firstIndex(where: { $0.id == m.clientId }) else { return }
             outgoing[i].status = Outgoing.Status(rawValue: m.status) ?? .sent
             outgoing[i].note = m.note
+            saveOutgoing()
             if outgoing[i].status == .failed { UINotificationFeedbackGenerator().notificationOccurred(.error) }
         case "notifications":
             guard let m = try? dec.decode(NotificationsMsg.self, from: data) else { return }
@@ -429,6 +461,7 @@ final class BridgeClient {
         let shown = text.isEmpty && !images.isEmpty ? "Please look at the attached image." : text
         outgoing.append(Outgoing(id: id, sessionId: sessionId, text: shown, status: connection == .connected ? .sending : .failed,
                                  note: connection == .connected ? nil : "Not connected to the Mac", images: images))
+        saveOutgoing()
         guard connection == .connected else { return }
         var m: [String: Any] = ["t": "send", "sessionId": sessionId, "text": text, "mode": mode.rawValue, "clientId": id]
         if !images.isEmpty { m["images"] = images.map { $0.base64EncodedString() } }

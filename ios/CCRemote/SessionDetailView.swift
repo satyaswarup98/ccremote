@@ -252,10 +252,17 @@ struct OutgoingBubble: View {
     @ViewBuilder private var status: some View {
         switch item.status {
         case .sending:
-            HStack(spacing: 5) { ProgressView().controlSize(.mini); Text("Sending…") }
-                .font(.caption2).foregroundStyle(Theme.secondary)
+            HStack(spacing: 12) {
+                HStack(spacing: 5) { ProgressView().controlSize(.mini); Text("Sending…") }.foregroundStyle(Theme.secondary)
+                copyButton
+            }
+            .font(.caption2)
         case .sent:
-            Label("Sent", systemImage: "checkmark").font(.caption2).foregroundStyle(Theme.secondary)
+            HStack(spacing: 12) {
+                Label("Sent", systemImage: "checkmark").foregroundStyle(Theme.secondary)
+                copyButton
+            }
+            .font(.caption2)
         case .queued:
             VStack(alignment: .trailing, spacing: 4) {
                 Label(item.note ?? "Queued", systemImage: "clock").font(.caption2).foregroundStyle(Theme.amber)
@@ -275,7 +282,7 @@ struct OutgoingBubble: View {
         }
     }
 
-    // Only for messages that didn't get through: copy it to paste on the Mac yourself (Universal Clipboard).
+    // On every message you send: copy it to paste on the Mac yourself if needed (Universal Clipboard).
     @State private var copied = false
     private var copyButton: some View {
         Button {
