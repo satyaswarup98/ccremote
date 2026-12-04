@@ -31,8 +31,11 @@ final class BridgeClient {
     private var connectingHost: String?
 
     private func networkChanged(satisfied: Bool, kind: String) {
-        defer { networkKind = kind }
-        guard satisfied, wantConnection, networkKind != nil, networkKind != kind || connection != .connected else { return }
+        let previous = networkKind
+        networkKind = kind
+        guard satisfied, wantConnection, !suspended, previous != nil, connection != .connecting else { return }
+        // Replace a live connection only when the phone moved to another network; otherwise only retry a dead one.
+        if connection == .connected && previous == kind { return }
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
         session?.invalidateAndCancel()
@@ -77,6 +80,7 @@ final class BridgeClient {
         var note: String?
         var images: [Data] = []
         var at = Date()
+        var lastTry: Date? = nil   // last time it was actually handed to a live connection
     }
 
     // Messages are kept on the phone until they show up in the chat, so closing the app never loses one.
@@ -111,7 +115,9 @@ final class BridgeClient {
         guard let i = outgoing.firstIndex(where: { $0.id == o.id }) else { return }
         outgoing[i].status = .sending
         outgoing[i].note = nil
+        outgoing[i].lastTry = connection == .connected ? Date() : nil
         saveOutgoing()
+        guard connection == .connected else { if !suspended && socket == nil { connect() }; return }
         var m: [String: Any] = ["t": "send", "sessionId": o.sessionId, "text": o.text, "mode": "auto", "clientId": o.id]
         if !o.images.isEmpty { m["images"] = o.images.map { $0.base64EncodedString() } }
         send(m)
@@ -264,6 +270,96 @@ final class BridgeClient {
         if let subscribed { send(["t": "subscribe", "sessionId": subscribed]) }
     }
 
+    // MARK: Staying connected
+
+    private var suspended = false
+    private var heartbeat: Task<Void, Never>?
+
+    /// App went to the background: iOS will freeze it and the connection dies silently, so close it now.
+    func enterBackground() {
+        setForeground(false)
+        suspended = true
+        heartbeat?.cancel()
+        socket?.cancel(with: .goingAway, reason: nil)
+        socket = nil
+        session?.invalidateAndCancel()
+        session = nil
+        connection = .disconnected
+    }
+
+    /// App is on screen again: always start a fresh connection (an old one may be dead without saying so).
+    func enterForeground() {
+        suspended = false
+        if socket != nil {
+            heartbeat?.cancel()
+            socket?.cancel(with: .goingAway, reason: nil)
+            socket = nil
+            session?.invalidateAndCancel()
+            session = nil
+        }
+        candidateIndex = 0
+        retry = 0
+        connect()
+    }
+
+    private final class Once: @unchecked Sendable {
+        private var done = false
+        private let lock = NSLock()
+        func claim() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
+    }
+
+    private static func ping(_ task: URLSessionWebSocketTask, timeout: Double) async -> Bool {
+        await withCheckedContinuation { c in
+            let once = Once()
+            task.sendPing { error in if once.claim() { c.resume(returning: error == nil) } }
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { if once.claim() { c.resume(returning: false) } }
+        }
+    }
+
+    /// Every 12 s: is the Mac still answering? If not, reconnect instead of sending into a dead connection.
+    private func startHeartbeat(_ task: URLSessionWebSocketTask) {
+        heartbeat?.cancel()
+        heartbeat = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(12))
+                guard let self, self.socket === task, !Task.isCancelled else { return }
+                self.expireStuckMessages()
+                if await Self.ping(task, timeout: 6) { continue }
+                guard self.socket === task else { return }
+                task.cancel(with: .goingAway, reason: nil)
+                self.socketDied(URLError(.networkConnectionLost), closeCode: 0)
+                return
+            }
+        }
+    }
+
+    /// Hands every message still waiting to the (new) connection. The Mac ignores ones it already handled.
+    private func flushOutgoing() {
+        var changed = false
+        for i in outgoing.indices where outgoing[i].status == .sending {
+            let o = outgoing[i]
+            var m: [String: Any] = ["t": "send", "sessionId": o.sessionId, "text": o.text, "mode": "auto", "clientId": o.id]
+            if !o.images.isEmpty { m["images"] = o.images.map { $0.base64EncodedString() } }
+            send(m)
+            outgoing[i].lastTry = Date()
+            changed = true
+        }
+        if changed { saveOutgoing() }
+    }
+
+    /// A message the Mac never answered about (90 s after it was handed over) stops spinning.
+    private func expireStuckMessages() {
+        var changed = false
+        for i in outgoing.indices where outgoing[i].status == .sending {
+            if let t = outgoing[i].lastTry, Date().timeIntervalSince(t) > 90 {
+                outgoing[i].status = .failed
+                outgoing[i].note = "No answer from the Mac. It may still have arrived: check the chat, or retry."
+                changed = true
+            }
+        }
+        if changed { saveOutgoing() }
+    }
+
     func disconnect() {
         wantConnection = false
         socket?.cancel(with: .goingAway, reason: nil)
@@ -283,6 +379,8 @@ final class BridgeClient {
                         self.connection = .connected
                         self.retry = 0
                         self.candidateIndex = 0
+                        self.startHeartbeat(task)
+                        self.flushOutgoing()
                         // Remember which address worked, so it's tried first next time.
                         if let h = self.connectingHost { self.updateActive { $0.host = h } }
                     }
@@ -297,6 +395,7 @@ final class BridgeClient {
     }
 
     private func socketDied(_ error: Error, closeCode: Int) {
+        heartbeat?.cancel()
         socket = nil
         session?.invalidateAndCancel()
         session = nil
@@ -305,7 +404,7 @@ final class BridgeClient {
             return
         }
         connection = .failed(Self.describe(error))
-        guard wantConnection else { return }
+        guard wantConnection, !suspended else { return }
         // Try the Mac's other local addresses before backing off.
         if let p = pairing, candidateIndex + 1 < candidates(p).count {
             candidateIndex += 1
@@ -318,7 +417,7 @@ final class BridgeClient {
         let delay = min(Double(1 << min(retry, 4)), 15)
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(delay))
-            if self.wantConnection && self.socket == nil { self.connect() }
+            if self.wantConnection && !self.suspended && self.socket == nil { self.connect() }
         }
     }
 
@@ -459,10 +558,11 @@ final class BridgeClient {
         let id = UUID().uuidString
         // The Mac sends this text when only images are attached; matching it later replaces the local bubble.
         let shown = text.isEmpty && !images.isEmpty ? "Please look at the attached image." : text
-        outgoing.append(Outgoing(id: id, sessionId: sessionId, text: shown, status: connection == .connected ? .sending : .failed,
-                                 note: connection == .connected ? nil : "Not connected to the Mac", images: images))
+        outgoing.append(Outgoing(id: id, sessionId: sessionId, text: shown, status: .sending,
+                                 note: nil, images: images, lastTry: connection == .connected ? Date() : nil))
         saveOutgoing()
-        guard connection == .connected else { return }
+        // Not connected right now: it's sent as soon as the connection is back (flushOutgoing).
+        guard connection == .connected else { if !suspended && socket == nil { connect() }; return }
         var m: [String: Any] = ["t": "send", "sessionId": sessionId, "text": text, "mode": mode.rawValue, "clientId": id]
         if !images.isEmpty { m["images"] = images.map { $0.base64EncodedString() } }
         send(m)

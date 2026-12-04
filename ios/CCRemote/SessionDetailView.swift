@@ -253,7 +253,7 @@ struct OutgoingBubble: View {
         switch item.status {
         case .sending:
             HStack(spacing: 12) {
-                HStack(spacing: 5) { ProgressView().controlSize(.mini); Text("Sending…") }.foregroundStyle(Theme.secondary)
+                HStack(spacing: 5) { ProgressView().controlSize(.mini); Text(item.lastTry == nil ? "Waiting for connection…" : "Sending…") }.foregroundStyle(Theme.secondary)
                 copyButton
             }
             .font(.caption2)

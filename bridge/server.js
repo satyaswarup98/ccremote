@@ -109,6 +109,14 @@ const pending = new Map();    // requestId -> { info, resolve, timer }
 const queued = new Map();     // sessionId -> [text] waiting for the next Stop
 const tails = new Map();      // sessionId -> TranscriptTail
 const vscodeSends = new Map(); // sessionId -> resolve(), waiting for UserPromptSubmit after a "Send to VS Code"
+// Phone message IDs already taken (last 500), with their latest result, so resends after a reconnect
+// don't deliver the same message twice.
+const handledSends = new Map();
+function rememberSend(id, result) {
+  handledSends.delete(id);
+  handledSends.set(id, result);
+  if (handledSends.size > 500) handledSends.delete(handledSends.keys().next().value);
+}
 const launches = new Map();   // CCR_ORIGIN token -> { ws, placeholderId, title } for sessions started from the phone
 
 // Starts claude in tmux and immediately shows it on the phone as a "Starting…" session with a live
@@ -882,9 +890,22 @@ async function onPhoneMessage(ws, c, m) {
         text = `${text || 'Please look at the attached image.'}\n\n${paths.map(p => `[Image attached from my phone: ${p}]`).join('\n')}`;
       }
       if (!s || !text) return;
+      // The phone resends messages after a reconnect; one this bridge already took is never delivered twice.
+      if (m.clientId && handledSends.has(m.clientId)) {
+        const prev = handledSends.get(m.clientId);
+        log(`duplicate send ${m.clientId.slice(0, 8)} ignored (${prev.status})`);
+        if (ws.readyState === 1) ws.send(JSON.stringify({ t: 'sendResult', clientId: m.clientId, sessionId: s.id, status: prev.status, note: prev.note }));
+        return;
+      }
+      if (m.clientId) rememberSend(m.clientId, { status: 'sending', note: null });
       // The phone shows the message right away and updates it from this result (sent / queued / failed).
       const report = (status, note = null) => {
-        if (m.clientId && ws.readyState === 1) ws.send(JSON.stringify({ t: 'sendResult', clientId: m.clientId, sessionId: s.id, status, note }));
+        if (m.clientId) rememberSend(m.clientId, { status, note });
+        // The phone may have reconnected meanwhile: answer on every connection of that phone.
+        const targets = m.clientId ? [...clients.keys()].filter(w => clients.get(w)?.device?.id === c.device.id) : [ws];
+        for (const w of targets.length ? targets : [ws]) {
+          if (m.clientId && w.readyState === 1) w.send(JSON.stringify({ t: 'sendResult', clientId: m.clientId, sessionId: s.id, status, note }));
+        }
         if (!m.clientId && note) toast(ws, note, status === 'failed' ? 'error' : 'info');
       };
       const enqueue = note => { const q = queued.get(s.id) ?? []; q.push(text); queued.set(s.id, q); broadcastState(); report('queued', note); };

@@ -33,11 +33,10 @@ struct CCRemoteApp: App {
         .onChange(of: phase) { _, now in
             switch now {
             case .active:
-                client.connect()
-                client.setForeground(true)
+                client.enterForeground()
                 UNUserNotificationCenterBadgeReset.reset()
             case .background:
-                client.setForeground(false)
+                client.enterBackground()
             default: break
             }
         }
