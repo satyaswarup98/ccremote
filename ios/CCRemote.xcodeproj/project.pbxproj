@@ -16,6 +16,7 @@
 		6282DC7352907C4104E04FE9 /* BuildInfo.swift in Sources */ = {isa = PBXBuildFile; fileRef = 431A3A6D745808D5191587DD /* BuildInfo.swift */; };
 		7BA9953571A9D1D19FF6E8D7 /* Discovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10045F87E99F9EF77A29E8D5 /* Discovery.swift */; };
 		7DE2DB25E83FD179C76F07C5 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BC02D79DE1BAE68C6D778CE5 /* Assets.xcassets */; };
+		839115A056D8A09B34DDC4DA /* SecurityViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F7516C509A158815E274863 /* SecurityViews.swift */; };
 		89DD1AAF116C5B2D22483BBE /* CCRemoteApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 890F6016F451E3FE61D7A4FA /* CCRemoteApp.swift */; };
 		92D6FACE738A9B543866F52A /* RequestSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = AEE80B1506B14BE0A320C049 /* RequestSheet.swift */; };
 		9601140B23F8038B7D24D94E /* SessionDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 72701CDE2264BBB7CDAB9A06 /* SessionDetailView.swift */; };
@@ -40,6 +41,7 @@
 		3F438795BF49D8EDF59DF0B5 /* MarkdownView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownView.swift; sourceTree = "<group>"; };
 		431A3A6D745808D5191587DD /* BuildInfo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BuildInfo.swift; sourceTree = "<group>"; };
 		5E31A788CF1A82EA14DA7D61 /* Attachments.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Attachments.swift; sourceTree = "<group>"; };
+		5F7516C509A158815E274863 /* SecurityViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecurityViews.swift; sourceTree = "<group>"; };
 		72701CDE2264BBB7CDAB9A06 /* SessionDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionDetailView.swift; sourceTree = "<group>"; };
 		7CF0F311975C19E041DFE3F1 /* ShareText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareText.swift; sourceTree = "<group>"; };
 		890F6016F451E3FE61D7A4FA /* CCRemoteApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CCRemoteApp.swift; sourceTree = "<group>"; };
@@ -86,6 +88,7 @@
 				2D625696D8D07B3832F3C299 /* PairingView.swift */,
 				178CACC5858F4D524DA93BAD /* Pinning.swift */,
 				AEE80B1506B14BE0A320C049 /* RequestSheet.swift */,
+				5F7516C509A158815E274863 /* SecurityViews.swift */,
 				72701CDE2264BBB7CDAB9A06 /* SessionDetailView.swift */,
 				C4E1AD9917514126031A4DB8 /* SessionsView.swift */,
 				E7EECACA8F5807F60C77D570 /* SettingsView.swift */,
@@ -211,6 +214,7 @@
 				E9F14E556CBC1AC05EE16866 /* PairingView.swift in Sources */,
 				AD87405843CDF8F842B1BE13 /* Pinning.swift in Sources */,
 				92D6FACE738A9B543866F52A /* RequestSheet.swift in Sources */,
+				839115A056D8A09B34DDC4DA /* SecurityViews.swift in Sources */,
 				9601140B23F8038B7D24D94E /* SessionDetailView.swift in Sources */,
 				C79EF282DED5C04A515553D2 /* SessionsView.swift in Sources */,
 				D831671DB4C73A237060D04E /* SettingsView.swift in Sources */,

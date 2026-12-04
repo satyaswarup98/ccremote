@@ -287,6 +287,14 @@ async function status() {
   console.log(`phones connected: ${s.clients}   paired: ${s.devices.map(d => d.name).join(', ') || 'none'}`);
   console.log(`addresses: ${s.ips.map(i => `${i.address}:${s.port}`).join('  ')}`);
   console.log(`notifications: ntfy topic ${c.b(s.ntfyTopic)}`);
+  const sec = s.security ?? {};
+  console.log(`mobile data: ${s.publicAddresses?.length ? `[${s.publicAddresses[0]}]:${s.port}` : c.d('no public IPv6 address right now')}`);
+  console.log(`two-step password: ${sec.passwordSet ? c.g('on') : c.o('off') + c.d('  (set one: ccr password)')}${sec.suspicious ? c.r(`   ALERT until ${new Date(sec.suspiciousUntil).toLocaleString()}: phones must re-enter it`) : ''}${sec.passwordLockedFor ? c.r('   password entry locked') : ''}`);
+  const ev = (s.events ?? []).filter(e => !/^paired|^password/.test(e.kind)).slice(0, 4);
+  if (ev.length) {
+    console.log('recent security events:');
+    for (const e of ev) console.log(c.d(`  ${new Date(e.at).toLocaleString()}  ${e.kind}${e.detail ? ` (${e.detail})` : ''}  from ${e.ip ?? '?'}`));
+  }
   console.log(`\nsessions:`);
   if (!s.sessions.length) console.log(c.d('  none yet. They appear on their next activity (new prompt, tool call, or start).'));
   for (const x of s.sessions) {
@@ -308,6 +316,57 @@ async function devicesCmd(args) {
   console.log(`Removed ${devices.length - keep.length} device(s).`);
 }
 
+// Reads a line without echoing it (for passwords).
+function askHidden(prompt) {
+  return new Promise(resolve => {
+    process.stdout.write(prompt);
+    const stdin = process.stdin;
+    if (!stdin.isTTY) {   // piped: read one line
+      let buf = '';
+      stdin.on('data', d => { buf += d; const i = buf.indexOf('\n'); if (i >= 0) { stdin.pause(); resolve(buf.slice(0, i)); } });
+      return;
+    }
+    stdin.setRawMode(true);
+    stdin.resume();
+    let s = '';
+    const onData = chunk => {
+      for (const ch of chunk.toString('utf8')) {
+        if (ch === '\r' || ch === '\n') {
+          stdin.setRawMode(false); stdin.pause(); stdin.off('data', onData);
+          process.stdout.write('\n');
+          return resolve(s);
+        }
+        if (ch === '\u0003') { stdin.setRawMode(false); process.stdout.write('\n'); process.exit(130); }
+        if (ch === '\u007f') { s = s.slice(0, -1); continue; }
+        s += ch;
+      }
+    };
+    stdin.on('data', onData);
+  });
+}
+
+async function passwordCmd(args) {
+  if (args[0] === 'off') {
+    const r = await api('POST', '/ctl/password', { password: null });
+    console.log(r.error ? c.r(r.error) : 'Two-step password turned off. Phones are no longer asked for it.');
+    return;
+  }
+  if (args[0] === 'reset-alert') {
+    await api('POST', '/ctl/password', { reset: true });
+    console.log('Alert cleared and password entry unlocked.');
+    return;
+  }
+  console.log(`${c.o('Two-step password')} ${c.d('(asked on the phone now and then, and whenever something looks suspicious)')}`);
+  const pw = await askHidden('  New password (at least 6 characters): ');
+  if ([...pw].length < 6) { console.log(c.r('  Too short.')); process.exit(1); }
+  if (await askHidden('  Same again: ') !== pw) { console.log(c.r('  They don\'t match.')); process.exit(1); }
+  const r = await api('POST', '/ctl/password', { password: pw });
+  if (r.error) { console.log(c.r(`  ${r.error}`)); process.exit(1); }
+  console.log(`${c.g('✓')} Saved. Paired phones count as confirmed now; they'll be asked for it every few days,`);
+  console.log(c.d('  the first time they connect from outside your Wi-Fi, and after anyone tries wrong codes.'));
+  console.log(c.d('  Forgot it? Run ccr password again on this Mac to set a new one.'));
+}
+
 const [cmd, ...args] = process.argv.slice(2);
 switch (cmd) {
   case 'install': await install(); break;
@@ -326,6 +385,7 @@ switch (cmd) {
     console.log('Away is automatic now: when the Mac is locked or untouched for 2 minutes, finished turns wait for your phone.');
     break;
   case 'permissions': await setupPermissions(); break;
+  case 'password': await passwordCmd(args); break;
   case 'test-notify': {
     const r = await api('POST', '/ctl/test-notify');
     if (r.error) { console.log(c.r(`ntfy didn't accept it: ${r.error}`)); break; }
@@ -344,6 +404,7 @@ switch (cmd) {
   ccr status           sessions, away state, connected phones
   ccr devices          list paired phones;  ccr unpair <id|all>
   ccr permissions      check/ask for the macOS permissions VS Code typing needs
+  ccr password         set the two-step password (ccr password off | reset-alert)
   ccr test-notify      send a test notification to the phone (via ntfy)
   ccr logs | restart | uninstall | start (foreground)`);
 }

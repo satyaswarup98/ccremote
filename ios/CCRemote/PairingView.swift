@@ -11,6 +11,8 @@ struct PairingView: View {
     @State private var code = ""
     @State private var busy = false
     @State private var error: String?
+    @State private var needPassword = false
+    @State private var password = ""
     @FocusState private var codeFocused: Bool
 
     private var target: (host: String, port: Int)? {
@@ -111,7 +113,7 @@ struct PairingView: View {
                         if digits != new { code = digits }
                         // Clearing the boxes after a failure must not hide the failure message.
                         if !digits.isEmpty { error = nil }
-                        if digits.count == 6 { submit() }
+                        if digits.count == 6 && !needPassword { submit() }
                     }
                 HStack(spacing: 8) {
                     ForEach(0..<6, id: \.self) { i in
@@ -124,6 +126,16 @@ struct PairingView: View {
             .contentShape(Rectangle())
             .onTapGesture { codeFocused = true }
 
+            if needPassword {
+                Text("TWO-STEP PASSWORD").font(.caption.weight(.semibold)).foregroundStyle(Theme.secondary)
+                    .padding(.top, 4)
+                SecureField("Password", text: $password)
+                    .textContentType(.password)
+                    .submitLabel(.go)
+                    .onSubmit(submit)
+                    .padding(16)
+                    .glassPanel(cornerRadius: 18, tint: Theme.accent.opacity(0.2))
+            }
             if let error {
                 Label(error, systemImage: "exclamationmark.circle.fill")
                     .font(.subheadline).foregroundStyle(Theme.red)
@@ -135,8 +147,8 @@ struct PairingView: View {
                 }
             }
             .buttonStyle(PrimaryButtonStyle())
-            .disabled(code.count != 6 || busy)
-            .opacity(code.count == 6 ? 1 : 0.5)
+            .disabled(code.count != 6 || busy || (needPassword && password.isEmpty))
+            .opacity(code.count == 6 && !(needPassword && password.isEmpty) ? 1 : 0.5)
         }
     }
 
@@ -174,9 +186,16 @@ struct PairingView: View {
         error = nil
         Task {
             do {
-                try await client.pair(host: t.host, port: t.port, code: code)
+                try await client.pair(host: t.host, port: t.port, code: code, password: needPassword ? password : nil)
                 onPaired?()
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
+            } catch BridgeClient.PairError.needPassword(let message) {
+                // Keep the code: the Mac only wants the password as well.
+                let retrying = needPassword
+                self.error = retrying ? message : nil
+                needPassword = true
+                password = ""
+                UINotificationFeedbackGenerator().notificationOccurred(retrying ? .error : .warning)
             } catch {
                 self.error = (error as? LocalizedError)?.errorDescription ?? "Couldn't reach the Mac: \(error.localizedDescription)"
                 code = ""

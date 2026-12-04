@@ -12,7 +12,8 @@ import {
   ensureStateDir, loadConfig, saveConfig, readSecret, certFingerprint,
 } from './lib/paths.js';
 import { TranscriptTail, toolSummary, PHONE_PREFIX } from './lib/transcript.js';
-import { macIdleSeconds, macLocked, findClaudeBinary, term, hostName, vscodeSubmit, vscodeWindowTitles, checkPermissions, claudeEnvFromVSCode } from './lib/system.js';
+import { macIdleSeconds, macLocked, findClaudeBinary, term, hostName, vscodeSubmit, vscodeWindowTitles, checkPermissions, claudeEnvFromVSCode, publicIPv6 } from './lib/system.js';
+import * as security from './lib/security.js';
 
 ensureStateDir();
 let config = loadConfig();
@@ -42,24 +43,104 @@ function startPairing() {
 
 // The phone proves it knows the code and binds it to the certificate it actually saw:
 // proof = HMAC-SHA256(key = code, msg = cert fingerprint hex). A different cert gives a different proof.
-function tryPair(proof, deviceName) {
-  if (!pairing || Date.now() > pairing.expiresAt) return { error: 'No active pairing code. Run `ccr pair` on the Mac.' };
+// From outside the home network, or while the Mac is suspicious, the two-step password is needed too.
+function tryPair({ proof, deviceName, password }, ip) {
+  const outside = !isLocal(ip);
+  if (outside && config.allowInternet === false) return { status: 403, error: 'This Mac only accepts phones on its own Wi-Fi.' };
+  if (security.pairBlocked(ip)) return { status: 429, error: 'Too many wrong codes from this network. Wait 15 minutes (or run ccr password reset-alert on the Mac), then run ccr pair again.' };
+  const needPassword = outside || security.suspicious();
+  if (outside && !security.hasPassword()) {
+    security.note('pairing from outside refused (no password set)', ip);
+    return { status: 403, error: 'Pair on the same Wi-Fi as the Mac. (Pairing over mobile data needs a two-step password, set on the Mac with: ccr password)' };
+  }
+  if (needPassword && security.hasPassword() && !password) {
+    return { status: 401, needPassword: true, error: 'This Mac asks for your two-step password.' };
+  }
+  if (!pairing || Date.now() > pairing.expiresAt) return { status: 401, error: 'No active pairing code. Run `ccr pair` on the Mac.' };
   const expected = crypto.createHmac('sha256', pairing.code).update(FINGERPRINT).digest('hex');
   const ok = typeof proof === 'string' && proof.length === expected.length
     && crypto.timingSafeEqual(Buffer.from(proof), Buffer.from(expected));
   if (!ok) {
     pairing.failures += 1;
-    if (pairing.failures >= 5) { pairing = null; log('pairing code burned after 5 failures'); }
-    return { error: 'Wrong code.' };
+    if (pairing.failures >= 5) { pairing = null; log('pairing code burned after 5 failures'); security.markSuspicious('pairing code burned after 5 wrong tries', ip) && alertOwner('5 wrong pairing codes', ip); }
+    if (security.pairFailed(ip, outside)) alertOwner('wrong pairing codes', ip);
+    return { status: 401, error: 'Wrong code.' };
+  }
+  if (needPassword && security.hasPassword()) {
+    const r = security.checkPassword(password, ip);
+    if (!r.ok) {
+      if (r.alert) alertOwner('wrong two-step passwords while pairing', ip);
+      return { status: 401, needPassword: true, error: r.error };
+    }
   }
   pairing = null;
   const token = crypto.randomBytes(32).toString('base64url');
-  const device = { id: crypto.randomUUID(), name: String(deviceName || 'iPhone').slice(0, 60), tokenHash: sha(token), created: new Date().toISOString(), lastSeen: null };
+  const device = {
+    id: crypto.randomUUID(), name: String(deviceName || 'iPhone').slice(0, 60), tokenHash: sha(token),
+    created: new Date().toISOString(), lastSeen: null,
+    verifiedAt: Date.now(), pwCheckDue: security.nextCheck(), outsideOk: outside,
+  };
   devices.push(device);
   saveDevices();
   setTimeout(tickIdle, 0);
-  log(`paired device "${device.name}"`);
+  security.note(`paired "${device.name}"`, ip);
+  log(`paired device "${device.name}" from ${ip}`);
   return { token, deviceId: device.id, macName: HOST };
+}
+
+// ---------- home network, internet address, alerts ----------
+
+let publicAddrs = [];   // the Mac's stable public IPv6 addresses
+const isLocal = ip => isLocalAddress(ip);
+function isLocalAddress(ip) {
+  if (process.env.CCR_TEST_OUTSIDE) return false;   // test instances only: treat every phone as outside
+  return security.isLocalAddress(ip, publicAddrs.map(a => security.prefix64(a.address)));
+}
+
+// The phone needs the current public address to reach the Mac over mobile data. It gets it in every
+// state message; for when the app was closed while it changed, it's also left on ntfy (encrypted with a
+// key only paired phones can derive: they know this Mac's certificate fingerprint, ntfy readers don't).
+const WHERE_KEY = crypto.createHash('sha256').update(`ccremote-where:${FINGERPRINT}`).digest();
+let wherePublishedAt = 0;
+let wherePublished = '';
+async function refreshPublicAddrs() {
+  const found = config.allowInternet === false ? [] : await publicIPv6().catch(() => publicAddrs);
+  const before = publicAddrs.map(a => a.address).join(',');
+  publicAddrs = found;
+  const now = found.map(a => a.address).join(',');
+  if (now !== before) { log(`public address: ${now || 'none'}`); broadcastState(); }
+  // Republish every 6 h: ntfy.sh keeps messages for 12 h.
+  if (!now || !config.ntfyTopic || !devices.length) return;
+  if (now === wherePublished && Date.now() - wherePublishedAt < 6 * 3600e3) return;
+  const nonce = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', WHERE_KEY, nonce);
+  const body = Buffer.concat([c.update(JSON.stringify({ hosts: found.map(a => a.address), port: config.port, at: Date.now() })), c.final()]);
+  const sealed = Buffer.concat([nonce, body, c.getAuthTag()]).toString('base64');
+  try {
+    const res = await fetch(config.ntfyServer, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ topic: `${config.ntfyTopic}-where`, message: sealed }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (res.ok) { wherePublished = now; wherePublishedAt = Date.now(); }
+  } catch (e) { log('address publish failed:', e.message); }
+}
+setTimeout(refreshPublicAddrs, 500);
+setInterval(refreshPublicAddrs, 60e3);
+
+// Someone may be trying to get in: tell the owner on the Mac and the phone (at most every 10 minutes).
+let lastAlert = 0;
+function alertOwner(what, ip) {
+  log(`SECURITY: ${what} from ${ip}`);
+  if (Date.now() - lastAlert < 10 * 60e3) return;
+  lastAlert = Date.now();
+  const where = ip?.replace(/^::ffff:/i, '') ?? 'unknown';
+  const text = `${what} from ${where}. For the next 24 h, phones need the two-step password${security.hasPassword() ? '' : ' (none set yet: run ccr password)'}.`;
+  if (!process.env.CCR_TEST) execFile('/usr/bin/osascript', ['-e', `display notification ${JSON.stringify(text)} with title "CC Remote: someone tried to connect"`], () => {});
+  for (const [ws] of clients) toast(ws, `Security: ${text}`, 'error');
+  if (config.ntfyTopic && devices.length) {
+    ntfyPush({ title: 'CC Remote: someone tried to connect', message: text, priority: 5, tags: ['warning'] }).catch(() => {});
+  }
 }
 
 function deviceForToken(token) {
@@ -852,7 +933,8 @@ function snapshot() {
   return {
     t: 'state', mac: HOST, away, locked, awayMode: config.awayMode, idleThresholdSec: config.idleThresholdSec,
     ntfyTopic: config.ntfyTopic, ntfyServer: config.ntfyServer,
-    port: config.port, addresses: lanAddresses().map(a => ({ address: a.address, kind: a.kind })),
+    port: config.port, addresses: [...lanAddresses(), ...publicAddrs].map(a => ({ address: a.address, kind: a.kind })),
+    security: security.summary(),
     sessions: list,
     pending: [...pending.values()].map(p => p.info).filter(i => i.kind !== 'stop'),
   };
@@ -897,6 +979,26 @@ async function onPhoneMessage(ws, c, m) {
     case 'unsubscribe':
       c.subscribed = null;
       return;
+
+    // Set, change or turn off the two-step password from the phone. Changing it needs the current one.
+    case 'setPassword': {
+      const reply = (ok, error) => ws.send(JSON.stringify({ t: 'passwordResult', ok, error: error ?? null, security: security.summary() }));
+      if (security.hasPassword()) {
+        const r = security.checkPassword(m.current, c.ip);
+        if (!r.ok) {
+          if (r.alert) alertOwner(`wrong two-step passwords on "${c.device.name}"`, c.ip);
+          return reply(false, r.error === 'Wrong password.' ? 'The current password is wrong.' : r.error);
+        }
+      }
+      try { security.setPassword(m.password ?? null); } catch (e) { return reply(false, e.message); }
+      // Everyone paired now counts as confirmed; the routine checks start from here.
+      for (const d of devices) { d.verifiedAt = Date.now(); d.pwCheckDue = security.nextCheck(); }
+      saveDevices();
+      log(`two-step password ${m.password ? 'set' : 'removed'} from ${c.device.name}`);
+      reply(true);
+      broadcastState();
+      return;
+    }
 
     case 'decide': {
       const p = pending.get(m.requestId);
@@ -1270,8 +1372,19 @@ const local = http.createServer(async (req, res) => {
       const p = startPairing();
       return json(res, 200, { code: p.code, expiresAt: p.expiresAt, fingerprint: FINGERPRINT, host: HOST, port: config.port, ips: lanAddresses() });
     }
+    if (req.method === 'POST' && req.url === '/ctl/password') {
+      const { password = null, reset = false } = JSON.parse(await readBody(req));
+      if (!reset) {
+        try { security.setPassword(password); } catch (e) { return json(res, 400, { error: e.message }); }
+        if (password) for (const d of devices) { d.verifiedAt = Date.now(); d.pwCheckDue = security.nextCheck(); }
+        saveDevices();
+      }
+      security.clearAlarm();
+      broadcastState();
+      return json(res, 200, security.summary());
+    }
     if (req.method === 'GET' && req.url === '/ctl/status') {
-      return json(res, 200, { ...snapshot(), idleSec: Math.round(idleSec), devices: devices.map(({ tokenHash, ...d }) => d), fingerprint: FINGERPRINT, port: config.port, ips: lanAddresses(), clients: clients.size });
+      return json(res, 200, { ...snapshot(), events: security.recentEvents(8), publicAddresses: publicAddrs.map(a => a.address), idleSec: Math.round(idleSec), devices: devices.map(({ tokenHash, ...d }) => d), fingerprint: FINGERPRINT, port: config.port, ips: lanAddresses(), clients: clients.size });
     }
     if (req.method === 'POST' && req.url === '/ctl/away') {
       const { mode } = JSON.parse(await readBody(req));
@@ -1321,12 +1434,14 @@ const tlsServer = https.createServer({
   try {
     if (req.method === 'POST' && req.url === '/pair') {
       const body = JSON.parse(await readBody(req, 4096));
-      const r = tryPair(body.proof, body.deviceName);
-      if (r.error) log(`pairing rejected: ${r.error}`);
-      return json(res, r.error ? 401 : 200, r);
+      const { status = 200, ...r } = tryPair(body, req.socket.remoteAddress);
+      if (r.error) log(`pairing rejected (${req.socket.remoteAddress}): ${r.error}`);
+      return json(res, r.error ? status : 200, r);
     }
     if (req.method === 'GET' && req.url === '/info') {
-      return json(res, 200, { app: 'ccremote', mac: HOST, pairing: !!pairing && Date.now() < pairing.expiresAt });
+      // Outside the home network, don't say which Mac this is.
+      if (!isLocal(req.socket.remoteAddress)) return json(res, 200, { app: 'ccremote', needPassword: true });
+      return json(res, 200, { app: 'ccremote', mac: HOST, pairing: !!pairing && Date.now() < pairing.expiresAt, needPassword: security.suspicious() && security.hasPassword() });
     }
     json(res, 404, { error: 'not found' });
   } catch (e) {
@@ -1345,26 +1460,82 @@ tlsServer.on('upgrade', (req, socket, head) => {
     socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
     return socket.destroy();
   }
+  const ip = req.socket.remoteAddress;
+  if (!isLocal(ip) && config.allowInternet === false) {
+    socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+    return socket.destroy();
+  }
   wss.handleUpgrade(req, socket, head, ws => {
-    const c = { device, subscribed: null, foreground: true };
-    clients.set(ws, c);
-    device.lastSeen = new Date().toISOString();
-    saveDevices();
-    log(`phone connected: ${device.name} (${req.socket.remoteAddress})`);
-    ws.send(JSON.stringify(snapshot()));
-    ws.on('message', data => {
-      let m;
-      try { m = JSON.parse(data.toString()); } catch { return; }
-      onPhoneMessage(ws, c, m).catch(e => log('phone msg error:', e.message));
-    });
-    ws.on('close', () => { clients.delete(ws); log(`phone disconnected: ${device.name}`); });
     ws.isAlive = true;
     ws.on('pong', () => { ws.isAlive = true; });
+    const reason = gateReason(device, ip);
+    if (reason) return gate(ws, device, ip, reason);
+    admit(ws, device, ip);
   });
 });
 
+function admit(ws, device, ip) {
+  const c = { device, ip, subscribed: null, foreground: true };
+  clients.set(ws, c);
+  device.lastSeen = new Date().toISOString();
+  saveDevices();
+  log(`phone connected: ${device.name} (${ip})`);
+  ws.send(JSON.stringify(snapshot()));
+  ws.on('message', data => {
+    let m;
+    try { m = JSON.parse(data.toString()); } catch { return; }
+    onPhoneMessage(ws, c, m).catch(e => log('phone msg error:', e.message));
+  });
+  ws.on('close', () => { clients.delete(ws); log(`phone disconnected: ${device.name}`); });
+}
+
+// Why this phone must enter the two-step password before it gets anything (null: it doesn't).
+function gateReason(device, ip) {
+  if (!security.hasPassword()) return null;
+  if ((device.verifiedAt ?? 0) < security.suspiciousSince()) return 'Someone tried to connect to this Mac recently. To be safe, enter your two-step password.';
+  if (!isLocal(ip) && !device.outsideOk) return 'First connection from outside your Wi-Fi. Enter your two-step password.';
+  if (Date.now() > (device.pwCheckDue ?? 0)) return 'Routine check, so you don\'t forget it: enter your two-step password.';
+  return null;
+}
+
+function markVerified(device, ip) {
+  device.verifiedAt = Date.now();
+  device.pwCheckDue = security.nextCheck();
+  if (!isLocal(ip)) device.outsideOk = true;
+  saveDevices();
+}
+
+// Connected but locked: only the password gets through. Nothing about sessions is sent until it's right.
+const gated = new Set();
+function gate(ws, device, ip, reason) {
+  gated.add(ws);
+  log(`phone ${device.name} (${ip}) asked for the two-step password: ${reason}`);
+  const ask = (extra = {}) => ws.send(JSON.stringify({ t: 'passwordRequired', reason, lockedFor: security.passwordLockedFor(), ...extra }));
+  ask();
+  const giveUp = setTimeout(() => ws.close(4003, 'password not entered'), 15 * 60e3);
+  const onMessage = data => {
+    let m;
+    try { m = JSON.parse(data.toString()); } catch { return; }
+    if (m.t !== 'password') return;
+    const r = security.checkPassword(m.password, ip);
+    if (!r.ok) {
+      if (r.alert) alertOwner(`wrong two-step passwords on "${device.name}"`, ip);
+      return ask({ error: r.error });
+    }
+    clearTimeout(giveUp);
+    gated.delete(ws);
+    ws.off('message', onMessage);
+    markVerified(device, ip);
+    log(`phone ${device.name} entered the two-step password`);
+    ws.send(JSON.stringify({ t: 'passwordOk' }));
+    admit(ws, device, ip);
+  };
+  ws.on('message', onMessage);
+  ws.on('close', () => { clearTimeout(giveUp); gated.delete(ws); });
+}
+
 setInterval(() => {
-  for (const ws of clients.keys()) {
+  for (const ws of [...clients.keys(), ...gated]) {
     if (!ws.isAlive) { ws.terminate(); continue; }
     ws.isAlive = false;
     ws.ping();
@@ -1392,8 +1563,9 @@ if (config.keepAwakeOnPower) {
   process.on('exit', () => awake.kill());
 }
 
-tlsServer.listen(config.port, '0.0.0.0', () => {
-  log(`phone endpoint on https://0.0.0.0:${config.port} (cert ${FINGERPRINT.slice(0, 16)}…)`);
+// '::' takes IPv4 and IPv6, so the phone can also come in over the public IPv6 address from mobile data.
+tlsServer.listen(config.port, '::', () => {
+  log(`phone endpoint on https://[::]:${config.port} (cert ${FINGERPRINT.slice(0, 16)}…)`);
   // Advertise on Bonjour so the app finds the Mac without typing an IP.
   const dnssd = spawn('/usr/bin/dns-sd', ['-R', `CC Remote on ${HOST}`, '_ccremote._tcp', 'local', String(config.port), `fp=${FINGERPRINT.slice(0, 16)}`], { stdio: 'ignore' });
   process.on('exit', () => dnssd.kill());

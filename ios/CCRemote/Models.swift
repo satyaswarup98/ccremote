@@ -10,6 +10,7 @@ struct BridgeState: Decodable {
     let ntfyServer: String?
     let port: Int?
     let addresses: [BridgeAddress]?
+    let security: SecurityInfo?
     let sessions: [SessionInfo]
     let pending: [PendingRequest]
 }
@@ -137,7 +138,13 @@ struct TranscriptItem: Decodable, Identifiable, Hashable {
 
 struct BridgeAddress: Decodable, Hashable {
     let address: String
-    let kind: String
+    let kind: String          // lan | internet (public IPv6, for mobile data)
+}
+
+struct SecurityInfo: Decodable, Hashable {
+    let passwordSet: Bool
+    let suspicious: Bool
+    let passwordLockedFor: Double?
 }
 
 struct Pairing: Codable, Equatable, Identifiable {
@@ -149,6 +156,9 @@ struct Pairing: Codable, Equatable, Identifiable {
     var deviceId: String
     // Every local address the Mac has reported, tried in turn when one fails.
     var hosts: [String]? = nil
+    // Where the Mac leaves its current internet address (encrypted) for when it changed while the app was closed.
+    var ntfyTopic: String? = nil
+    var ntfyServer: String? = nil
 
     // The certificate fingerprint identifies a Mac's bridge.
     var id: String { fingerprint }

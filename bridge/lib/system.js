@@ -516,3 +516,21 @@ export function hostName() {
     return os.hostname().replace(/\.local$/, '');
   }
 }
+
+// The Mac's public IPv6 addresses (reachable from mobile data when the router lets them through).
+// Only the stable "secured" ones: macOS's temporary privacy addresses change every few hours.
+export async function publicIPv6() {
+  const { stdout } = await promisify(execFile)('/sbin/ifconfig', [], { timeout: 3000 });
+  const out = [];
+  let iface = '';
+  for (const line of stdout.split('\n')) {
+    const head = line.match(/^(\w+):/);
+    if (head) { iface = head[1]; continue; }
+    const m = line.match(/^\s+inet6 ([0-9a-f:]+) prefixlen \d+ (.*)$/i);
+    if (!m || !/^(en|bridge)\d/.test(iface)) continue;
+    const [, addr, flags] = m;
+    if (!/^[23]/.test(addr) || /temporary|deprecated|detached|tentative|duplicated/.test(flags)) continue;
+    out.push({ iface, address: addr, kind: 'internet' });
+  }
+  return out;
+}

@@ -11,7 +11,7 @@ export const CONFIG_FILE = path.join(STATE_DIR, 'config.json');
 export const DEVICES_FILE = path.join(STATE_DIR, 'devices.json');
 export const SECRET_FILE = path.join(STATE_DIR, 'hook.secret');
 export const LOG_FILE = path.join(STATE_DIR, 'bridge.log');
-export const LOCAL_PORT = 8788;   // hooks + CLI, loopback only
+export const LOCAL_PORT = Number(process.env.CCR_LOCAL_PORT) || 8788;   // hooks + CLI, loopback only (override for test instances)
 export const PUBLIC_PORT = 8787;  // phone, TLS
 
 const DEFAULT_CONFIG = {

@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import UIKit
 import Network
+import CryptoKit
 
 @MainActor
 @Observable
@@ -45,10 +46,15 @@ final class BridgeClient {
         connect()
     }
 
-    // Last address that worked first, then every other address the Mac reported.
+    // Last address that worked first, then every other address the Mac reported. On mobile data the
+    // Mac's public IPv6 address comes first: its Wi-Fi addresses can't work there.
     private func candidates(_ p: Pairing) -> [String] {
         var out = [p.host]
         for h in p.hosts ?? [] where !out.contains(h) { out.append(h) }
+        if networkKind == "cellular" {
+            let internet = out.filter { $0.contains(":") }
+            out = internet + out.filter { !$0.contains(":") }
+        }
         return out
     }
 
@@ -157,6 +163,89 @@ final class BridgeClient {
     private var retry = 0
     private var wantConnection = false
     private var seenPending = Set<String>()
+    private var needsFlush = false
+
+    // MARK: Two-step password
+
+    struct PasswordPrompt: Equatable {
+        var reason: String
+        var error: String?
+        var lockedUntil: Date?
+    }
+    /// The Mac wants the two-step password before it sends anything (shown over everything).
+    private(set) var passwordPrompt: PasswordPrompt?
+    private(set) var passwordBusy = false
+    /// Just paired: suggest setting a two-step password if the Mac has none.
+    var offerPasswordSetup = false
+    private var passwordReply: ((Bool, String?) -> Void)?
+
+    var passwordSet: Bool { state?.security?.passwordSet ?? false }
+
+    func submitPassword(_ password: String) {
+        guard !password.isEmpty else { return }
+        passwordBusy = true
+        send(["t": "password", "password": password])
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(10))
+            if self.passwordBusy {
+                self.passwordBusy = false
+                self.passwordPrompt?.error = "No answer from the Mac. Check the connection and try again."
+            }
+        }
+    }
+
+    /// Sets, changes (needs `current`) or turns off (`new == nil`) the password. Returns an error message.
+    func setPassword(current: String?, new: String?) async -> String? {
+        guard connection == .connected else { return "Not connected to the Mac." }
+        return await withCheckedContinuation { (c: CheckedContinuation<String?, Never>) in
+            var done = false
+            let reply: (Bool, String?) -> Void = { ok, error in
+                guard !done else { return }
+                done = true
+                c.resume(returning: ok ? nil : (error ?? "The Mac didn't accept it."))
+            }
+            passwordReply = reply
+            var m: [String: Any] = ["t": "setPassword"]
+            if let current { m["current"] = current }
+            if let new { m["password"] = new }
+            send(m)
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(12))
+                reply(false, "No answer from the Mac. Try again.")
+            }
+        }
+    }
+
+    // MARK: Finding the Mac from mobile data
+
+    private var lastAddressLookup = Date.distantPast
+
+    /// The Mac leaves its current public address on ntfy, encrypted with a key derived from its
+    /// certificate fingerprint (which only paired phones know). Returns true if it found a new address.
+    private func lookUpAddress() async -> Bool {
+        guard let p = pairing, let topic = p.ntfyTopic, Date().timeIntervalSince(lastAddressLookup) > 60 else { return false }
+        lastAddressLookup = Date()
+        let server = p.ntfyServer ?? "https://ntfy.sh"
+        guard let url = URL(string: "\(server)/\(topic)-where/json?poll=1&since=12h") else { return false }
+        guard let (data, _) = try? await URLSession.shared.data(from: url) else { return false }
+        let key = SymmetricKey(data: SHA256.hash(data: Data("ccremote-where:\(p.fingerprint)".utf8)))
+        struct Where: Decodable { let hosts: [String]; let port: Int }
+        var found: Where?
+        for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
+            guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  let msg = obj["message"] as? String, let sealed = Data(base64Encoded: msg),
+                  let box = try? AES.GCM.SealedBox(combined: sealed),
+                  let plain = try? AES.GCM.open(box, using: key),
+                  let w = try? JSONDecoder().decode(Where.self, from: plain) else { continue }
+            found = w   // the newest one wins
+        }
+        guard let w = found, pairing?.id == p.id else { return false }
+        let known = Set(p.hosts ?? [])
+        let fresh = w.hosts.filter { !known.contains($0) }
+        guard !fresh.isEmpty else { return false }
+        updateActive { $0.hosts = fresh + ($0.hosts ?? []).filter { !$0.contains(":") } }
+        return true
+    }
 
     var sessions: [SessionInfo] { state?.sessions ?? [] }
     var pending: [PendingRequest] { state?.pending ?? [] }
@@ -165,7 +254,7 @@ final class BridgeClient {
 
     // MARK: Pairing
 
-    func pair(host: String, port: Int, code: String) async throws {
+    func pair(host: String, port: Int, code: String, password: String? = nil) async throws {
         let delegate = PinningDelegate(expected: nil)
         let s = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
         defer { s.finishTasksAndInvalidate() }
@@ -184,12 +273,17 @@ final class BridgeClient {
         req.httpMethod = "POST"
         req.timeoutInterval = 8
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: [
+        var body: [String: Any] = [
             "proof": PairingProof.make(code: code, fingerprint: fp),
             "deviceName": UIDevice.current.name,
-        ])
+        ]
+        if let password, !password.isEmpty { body["password"] = password }
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, resp) = try await s.data(for: req)
         let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        if obj["needPassword"] as? Bool == true {
+            throw PairError.needPassword(obj["error"] as? String ?? "This Mac asks for your two-step password.")
+        }
         guard (resp as? HTTPURLResponse)?.statusCode == 200, delegate.seenFingerprint == fp,
               let token = obj["token"] as? String else {
             throw PairError.message(obj["error"] as? String ?? "Pairing failed.")
@@ -200,6 +294,7 @@ final class BridgeClient {
         pairings.removeAll { $0.id == p.id }
         pairings.append(p)
         switchTo(p.id)
+        offerPasswordSetup = true
     }
 
     func switchTo(_ id: String) {
@@ -213,6 +308,7 @@ final class BridgeClient {
         subscribed = nil
         seenPending = []
         notifications = []
+        passwordPrompt = nil
         connect()
     }
 
@@ -224,6 +320,7 @@ final class BridgeClient {
         if wasActive {
             disconnect()
             state = nil
+            passwordPrompt = nil
             activeId = pairings.first?.id
             persist()
             if pairing != nil { connect() }
@@ -243,7 +340,10 @@ final class BridgeClient {
 
     enum PairError: LocalizedError {
         case message(String)
-        var errorDescription: String? { if case .message(let m) = self { m } else { nil } }
+        case needPassword(String)
+        var errorDescription: String? {
+            switch self { case .message(let m), .needPassword(let m): m }
+        }
     }
 
     // MARK: Connection
@@ -253,6 +353,7 @@ final class BridgeClient {
         wantConnection = true
         guard socket == nil else { return }
         connection = .connecting
+        needsFlush = true
         let hosts = candidates(p)
         let host = hosts[candidateIndex % hosts.count]
         connectingHost = host
@@ -380,7 +481,6 @@ final class BridgeClient {
                         self.retry = 0
                         self.candidateIndex = 0
                         self.startHeartbeat(task)
-                        self.flushOutgoing()
                         // Remember which address worked, so it's tried first next time.
                         if let h = self.connectingHost { self.updateActive { $0.host = h } }
                     }
@@ -416,6 +516,11 @@ final class BridgeClient {
         retry += 1
         let delay = min(Double(1 << min(retry, 4)), 15)
         Task { @MainActor in
+            // Every address failed: the Mac's internet address may have changed while the app was closed.
+            if await self.lookUpAddress(), self.wantConnection, !self.suspended, self.socket == nil {
+                self.connect()
+                return
+            }
             try? await Task.sleep(for: .seconds(delay))
             if self.wantConnection && !self.suspended && self.socket == nil { self.connect() }
         }
@@ -425,7 +530,7 @@ final class BridgeClient {
         let ns = error as NSError
         switch ns.code {
         case NSURLErrorCannotConnectToHost, NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost:
-            return "Can't reach the Mac. Same Wi-Fi? Is the bridge running (ccr status)?"
+            return "Can't reach the Mac. Is it on and is the bridge running (ccr status)? On mobile data, its router also has to let CC Remote in (see Settings → Mobile data)."
         case NSURLErrorCancelled:
             // Our pinning check cancels the connection when the certificate isn't this Mac's.
             return "Something other than your Mac answered, or the Mac's security key changed. If it keeps happening, re-pair from Settings."
@@ -447,10 +552,35 @@ final class BridgeClient {
             let newOnes = s.pending.filter { !seenPending.contains($0.id) }
             seenPending = Set(s.pending.map(\.id))
             state = s
+            passwordPrompt = nil
+            if needsFlush { needsFlush = false; flushOutgoing() }
             if let addrs = s.addresses?.map(\.address), !addrs.isEmpty {
                 updateActive { $0.hosts = addrs }
             }
+            if let topic = s.ntfyTopic {
+                updateActive { $0.ntfyTopic = topic; $0.ntfyServer = s.ntfyServer }
+            }
             if !newOnes.isEmpty { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
+        case "passwordRequired":
+            struct M: Decodable { let reason: String; let error: String?; let lockedFor: Double? }
+            guard let m = try? dec.decode(M.self, from: data) else { return }
+            passwordBusy = false
+            let locked = (m.lockedFor ?? 0) > 0 ? Date().addingTimeInterval(m.lockedFor! / 1000) : nil
+            passwordPrompt = PasswordPrompt(reason: m.reason, error: m.error, lockedUntil: locked)
+            if m.error != nil { UINotificationFeedbackGenerator().notificationOccurred(.error) }
+        case "passwordOk":
+            passwordBusy = false
+            passwordPrompt = nil
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            // Whatever the app sent before the password was dropped by the Mac: send it again.
+            send(["t": "fg", "value": true])
+            loadNotifications()
+            if let subscribed { send(["t": "subscribe", "sessionId": subscribed]) }
+        case "passwordResult":
+            struct M: Decodable { let ok: Bool; let error: String? }
+            guard let m = try? dec.decode(M.self, from: data) else { return }
+            passwordReply?(m.ok, m.error)
+            passwordReply = nil
         case "items":
             guard let m = try? dec.decode(ItemsMsg.self, from: data), m.sessionId == subscribed else { return }
             if m.reset { items = m.items } else {

@@ -77,9 +77,15 @@ struct RootView: View {
                     .transition(.opacity)
             }
             #endif
-            ToastOverlay()
+            if client.pairing != nil, let prompt = client.passwordPrompt {
+                PasswordGateView(prompt: prompt)
+                    .transition(.opacity)
+                    .zIndex(1)
+            }
+            ToastOverlay().zIndex(2)
         }
         .animation(.easeInOut, value: client.pairing == nil)
+        .animation(.easeInOut, value: client.passwordPrompt == nil)
         .foregroundStyle(Theme.text)
     }
 }

@@ -74,6 +74,12 @@ struct SessionsView: View {
                 .presentationDragIndicator(.visible)
         }
         .sheet(item: $activeRequest) { req in RequestSheet(request: req) }
+        // Right after pairing: suggest a two-step password if the Mac has none yet.
+        .sheet(isPresented: Binding(
+            get: { client.offerPasswordSetup && client.state != nil && !client.passwordSet && client.passwordPrompt == nil },
+            set: { if !$0 { client.offerPasswordSetup = false } })) {
+            PasswordSetupView(offered: true)
+        }
         .onChange(of: client.openSessionId) { _, id in
             guard let id else { return }
             client.openSessionId = nil

@@ -7,6 +7,7 @@ struct SettingsView: View {
     @State private var host = ""
     @State private var removing: Pairing?
     @State private var showAddMac = false
+    @State private var showPassword = false
 
     var body: some View {
         NavigationStack {
@@ -29,6 +30,41 @@ struct SettingsView: View {
                             }
                         }
                     }
+                }
+
+                Section {
+                    Button { showPassword = true } label: {
+                        HStack {
+                            Label("Two-step password", systemImage: "lock.shield")
+                            Spacer()
+                            Text(client.state == nil ? "—" : client.passwordSet ? "On" : "Off")
+                                .foregroundStyle(client.passwordSet ? Theme.green : Theme.secondary)
+                        }
+                    }
+                    .disabled(client.connection != .connected)
+                    if client.state?.security?.suspicious == true {
+                        Label("Someone tried wrong codes or passwords on this Mac in the last 24 hours. Phones are asked for the password again.", systemImage: "exclamationmark.triangle.fill")
+                            .font(.subheadline).foregroundStyle(Theme.amber)
+                    }
+                } header: {
+                    Text("Security")
+                } footer: {
+                    Text("Asked for now and then, the first time this iPhone connects over mobile data, and whenever something looks suspicious. Wrong pairing codes are limited to 3 per network every 15 minutes.")
+                }
+
+                Section {
+                    if let addr = client.state?.addresses?.first(where: { $0.kind == "internet" }) {
+                        LabeledContent("Internet address") {
+                            Text(addr.address).font(.caption.monospaced()).textSelection(.enabled)
+                        }
+                    } else {
+                        Text(client.state == nil ? "Connect on Wi-Fi first." : "The Mac has no public IPv6 address right now, so mobile data can't reach it.")
+                            .foregroundStyle(Theme.secondary)
+                    }
+                } header: {
+                    Text("Mobile data")
+                } footer: {
+                    Text("Away from home, the app connects straight to the Mac's internet (IPv6) address: no VPN or account. It's the same encrypted connection, locked to this Mac's key. If it can't connect, the home router's IPv6 firewall may be blocking incoming connections: allow port \(String(client.pairing?.port ?? 8787)) to this Mac there.")
                 }
 
                 Section {
@@ -100,6 +136,7 @@ struct SettingsView: View {
                     if client.pairing == nil { dismiss() }
                 }
             }
+            .sheet(isPresented: $showPassword) { PasswordSetupView() }
             .sheet(isPresented: $showAddMac) {
                 PairingView(onPaired: { showAddMac = false; dismiss() })
                     .appBackground()
