@@ -462,6 +462,7 @@ function sessionView(s) {
     lastMessage: s.lastMessage, lastPrompt: s.lastPrompt, permissionMode: s.permissionMode,
     updatedAt: s.updatedAt, queued: (queued.get(s.id) ?? []).length,
     holdingForPhone: reqs.some(r => r.kind === 'stop'),
+    settings: chatSettings.get(s.id) ?? null, stopping: stopRequested.has(s.id),
   };
 }
 
@@ -550,8 +551,9 @@ async function handleHook(ev, headers, abort) {
       if (launch?.headless) {
         const first = !launch.sessionId;
         launch.sessionId = s.id;
-        running.set(s.id, running.get(s.id) ?? null);
+        running.set(s.id, running.get(s.id) ?? launch.child ?? null);
         if (!phoneSessions.has(s.id)) { phoneSessions.set(s.id, { cwd: launch.cwd, title: launch.title }); savePhoneSessions(); }
+        if (first && launch.settings && Object.keys(launch.settings).length && !chatSettings.has(s.id)) { chatSettings.set(s.id, launch.settings); saveChatSettings(); }
         markPhoneSession(s);
         if (!s.title && launch.title) s.title = launch.title;
         broadcastState();
@@ -572,6 +574,7 @@ async function handleHook(ev, headers, abort) {
     }
 
     case 'UserPromptSubmit':
+      stopRequested.delete(s.id);   // a new turn starts fresh
       vscodeSends.get(s.id)?.(String(ev.prompt ?? ''));
       s.idlePinged = false;
       s.status = 'working';
@@ -581,6 +584,9 @@ async function handleHook(ev, headers, abort) {
       return null;
 
     case 'PreToolUse': {
+      if (stopRequested.has(s.id)) {
+        return { continue: false, stopReason: 'Stopped from the phone.', hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'Stopped from the phone.' } };
+      }
       s.status = 'working';
       s.activity = `${ev.tool_name}: ${toolSummary(ev.tool_name, ev.tool_input)}`.slice(0, 200);
       broadcastState();
@@ -602,6 +608,7 @@ async function handleHook(ev, headers, abort) {
 
     case 'PostToolUse':
     case 'PostToolUseFailure': {
+      if (stopRequested.has(s.id)) return { continue: false, stopReason: 'Stopped from the phone.' };
       s.status = 'working';
       s.activity = 'Thinking…';
       broadcastState();
@@ -679,6 +686,7 @@ async function handleHook(ev, headers, abort) {
     case 'Stop': {
       s.status = 'idle';
       s.activity = null;
+      if (stopRequested.delete(s.id)) { broadcastState(); return null; }
       if (ev.last_assistant_message) s.lastMessage = String(ev.last_assistant_message).slice(0, 4000);
       const waiting = takeQueued(s);
       if (waiting) return phoneMessageOutput(waiting);
@@ -934,7 +942,7 @@ function snapshot() {
     t: 'state', mac: HOST, away, locked, awayMode: config.awayMode, idleThresholdSec: config.idleThresholdSec,
     ntfyTopic: config.ntfyTopic, ntfyServer: config.ntfyServer,
     port: config.port, addresses: [...lanAddresses(), ...publicAddrs].map(a => ({ address: a.address, kind: a.kind })),
-    security: security.summary(),
+    security: security.summary(), models: modelChoices(),
     sessions: list,
     pending: [...pending.values()].map(p => p.info).filter(i => i.kind !== 'stop'),
   };
@@ -1085,6 +1093,40 @@ async function onPhoneMessage(ws, c, m) {
       broadcastState();
       return;
 
+    case 'chatSettings': {
+      const st = cleanSettings(m);
+      if (Object.keys(st).length) chatSettings.set(m.sessionId, st); else chatSettings.delete(m.sessionId);
+      saveChatSettings();
+      broadcastState();
+      return toast(ws, 'Saved. Used from the next message on.');
+    }
+
+    // Stop button: end the current turn now (phone-run turns), or at Claude's next step (VS Code / Terminal).
+    case 'stop': {
+      const s = sessions.get(m.sessionId);
+      if (!s) return;
+      stopRequested.add(s.id);
+      // Messages waiting for this chat aren't sent after a stop.
+      for (const item of queued.get(s.id) ?? []) if (typeof item === 'object') item.report?.('failed', 'Not sent: you stopped this chat. Retry to send it.');
+      queued.delete(s.id);
+      // Anything it's waiting on you for is answered "no, stop".
+      for (const p of [...pending.values()]) {
+        if (p.info.sessionId !== s.id) continue;
+        if (p.info.kind === 'permission') p.resolve({ behavior: 'deny', message: 'Stopped from the phone.', interrupt: true });
+        else p.resolve(null);
+      }
+      const child = running.get(s.id);
+      if (child?.pid) {
+        try { process.kill(-child.pid, 'SIGINT'); } catch { try { child.kill('SIGINT'); } catch {} }
+        setTimeout(() => { if (running.get(s.id) === child) { try { process.kill(-child.pid, 'SIGTERM'); } catch {} } }, 4000);
+      }
+      // Nothing running there: nothing to stop.
+      if (s.status !== 'working' && !child) stopRequested.delete(s.id);
+      log(`phone stopped ${s.project}`);
+      broadcastState();
+      return toast(ws, child?.pid ? 'Stopping…' : 'Stopping at Claude\'s next step…');
+    }
+
     case 'keys': {
       const s = sessions.get(m.sessionId);
       if (s?.termId) await term.sendKeys(s.termId, Array.isArray(m.keys) ? m.keys.slice(0, 20) : []);
@@ -1113,7 +1155,7 @@ async function onPhoneMessage(ws, c, m) {
       if (m.target !== 'terminal') {
         const text = String(m.text ?? '').trim();
         if (!text) return toast(ws, 'Type what Claude should do first.', 'error');
-        return newVSCodeChat(ws, cwd, text);
+        return newVSCodeChat(ws, cwd, text, cleanSettings(m));
       }
       return launchTerminal(ws, cwd, [], `New session in ${path.basename(cwd)}`);
     }
@@ -1209,6 +1251,31 @@ const phoneSessions = new Map(Object.entries((() => { try { return JSON.parse(fs
 const savePhoneSessions = () => fs.writeFileSync(PHONE_SESSIONS_FILE, JSON.stringify(Object.fromEntries(phoneSessions), null, 2));
 const running = new Map();   // sessionId -> child process of the turn in progress
 
+// Per-chat model / mode / effort chosen on the phone. Used whenever the phone runs that chat on the Mac
+// (chats started from the phone, and turns it runs in the background). VS Code keeps its own for chats
+// typed into there.
+const CHAT_SETTINGS_FILE = path.join(STATE_DIR, 'chat-settings.json');
+const chatSettings = new Map(Object.entries((() => { try { return JSON.parse(fs.readFileSync(CHAT_SETTINGS_FILE, 'utf8')); } catch { return {}; } })()));
+const saveChatSettings = () => fs.writeFile(CHAT_SETTINGS_FILE, JSON.stringify(Object.fromEntries(chatSettings), null, 2), () => {});
+const MODES = ['auto', 'plan', 'acceptEdits', 'manual'];
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+// Model choices shown on the phone. On Bedrock the plain "sonnet" alias still means an older Sonnet,
+// and Fable isn't offered there, so Bedrock gets full model IDs.
+function modelChoices() {
+  const bedrock = !!(claudeEnvFromVSCode().CLAUDE_CODE_USE_BEDROCK || process.env.CLAUDE_CODE_USE_BEDROCK);
+  return bedrock
+    ? [{ id: 'opus', label: 'Opus' }, { id: 'us.anthropic.claude-sonnet-5-5', label: 'Sonnet' }, { id: 'haiku', label: 'Haiku' }]
+    : [{ id: 'fable', label: 'Fable' }, { id: 'opus', label: 'Opus' }, { id: 'sonnet', label: 'Sonnet' }, { id: 'haiku', label: 'Haiku' }];
+}
+function cleanSettings(m = {}) {
+  const out = {};
+  if (typeof m.model === 'string' && /^[\w.:\-]{2,80}$/.test(m.model)) out.model = m.model;
+  if (MODES.includes(m.mode)) out.mode = m.mode;
+  if (EFFORTS.includes(m.effort)) out.effort = m.effort;
+  return out;
+}
+const stopRequested = new Set();   // sessions told to stop at their next step
+
 // fork: continue `resumeId` as a new copy (the original chat is left as it is).
 // Background runs (Mac locked, or sessions started from the phone) use the same permission mode as the
 // chat they continue, so they don't stop to ask about routine edits and commands. A chat that asks for
@@ -1228,13 +1295,14 @@ function adoptRunningTurns() {
       const id = m && /--resume\s+([0-9a-f-]{36})/.exec(m[2])?.[1];
       if (!id || /--fork-session/.test(m[2]) || running.has(id)) continue;
       const pid = Number(m[1]);
-      running.set(id, null);
+      running.set(id, { pid });
       log(`background turn still running for ${id.slice(0, 8)} (pid ${pid})`);
       const t = setInterval(() => {
         if (pidAlive(pid)) return;
         clearInterval(t);
         running.delete(id);
         const s = sessions.get(id);
+        if (stopRequested.delete(id)) { if (s) { s.status = 'idle'; s.activity = null; broadcastState(); } return; }
         if (s) { s.status = 'idle'; s.activity = null; broadcastState(); if (!drainQueued(s)) broadcastState(); }
       }, 3000);
     }
@@ -1242,19 +1310,22 @@ function adoptRunningTurns() {
 }
 setTimeout(adoptRunningTurns, 1500);
 
-function runPhoneTurn(ws, { cwd, text, resumeId = null, title = null, fork = false, permissionMode = null }) {
+function runPhoneTurn(ws, { cwd, text, resumeId = null, title = null, fork = false, permissionMode = null, settings = null }) {
   const bin = findClaudeBinary();
   if (!bin) return toast(ws, 'Could not find the claude program on the Mac.', 'error');
   const origin = crypto.randomBytes(8).toString('hex');
-  const launch = { ws, headless: true, cwd, title, sessionId: fork ? null : resumeId };
+  const chosen = settings ?? (resumeId ? chatSettings.get(resumeId) : null) ?? {};
+  const launch = { ws, headless: true, cwd, title, sessionId: fork ? null : resumeId, settings: chosen };
   launches.set(origin, launch);
-  const mode = handsFreeMode(permissionMode);
+  const mode = chosen.mode ?? handsFreeMode(permissionMode);
   const args = ['-p', '--permission-mode', mode,
+    ...(chosen.model ? ['--model', chosen.model] : []), ...(chosen.effort ? ['--effort', chosen.effort] : []),
     ...(resumeId ? ['--resume', resumeId] : []), ...(fork ? ['--fork-session'] : []), text];
   // Own process group, so restarting the bridge (launchd) doesn't kill a turn that's in progress.
   const child = spawn(bin, args, { cwd, stdio: 'ignore', detached: true, env: { ...process.env, ...claudeEnvFromVSCode(), CCR_ORIGIN: origin } });
+  launch.child = child;
   if (resumeId && !fork) running.set(resumeId, child);
-  log(`phone ${resumeId ? 'continued' : 'started'} a session in ${cwd} (pid ${child.pid}, ${mode} mode)`);
+  log(`phone ${resumeId ? 'continued' : 'started'} a session in ${cwd} (pid ${child.pid}, ${mode} mode${chosen.model ? `, ${chosen.model}` : ''}${chosen.effort ? `, ${chosen.effort} effort` : ''})`);
   child.on('error', e => { launches.delete(origin); toast(ws, `Couldn't start Claude: ${e.message}`, 'error'); });
   child.on('exit', code => {
     launches.delete(origin);
@@ -1263,6 +1334,7 @@ function runPhoneTurn(ws, { cwd, text, resumeId = null, title = null, fork = fal
     if (!id) return toast(ws, `Claude stopped before the session started (exit ${code}).`, 'error');
     const s = sessions.get(id);
     if (s) { s.status = 'idle'; s.activity = null; broadcastState(); }
+    if (stopRequested.delete(id)) return;
     if (s && drainQueued(s, ws)) return;
     notifyPhone({ kind: 'done', sessionId: id, project: path.basename(cwd), summary: (s?.lastMessage ?? 'Claude finished.').slice(0, 300) });
   });
@@ -1280,8 +1352,8 @@ function drainQueued(s, ws = null) {
   return true;
 }
 
-function newVSCodeChat(ws, cwd, text) {
-  runPhoneTurn(ws, { cwd, text, title: text.slice(0, 60) });
+function newVSCodeChat(ws, cwd, text, settings = {}) {
+  runPhoneTurn(ws, { cwd, text, title: text.slice(0, 60), settings });
   toast(ws, `Starting a new session in ${path.basename(cwd)}…`);
 }
 

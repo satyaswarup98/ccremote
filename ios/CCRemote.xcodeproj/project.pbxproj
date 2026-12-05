@@ -29,6 +29,7 @@
 		C79EF282DED5C04A515553D2 /* SessionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C4E1AD9917514126031A4DB8 /* SessionsView.swift */; };
 		D831671DB4C73A237060D04E /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7EECACA8F5807F60C77D570 /* SettingsView.swift */; };
 		E9F14E556CBC1AC05EE16866 /* PairingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D625696D8D07B3832F3C299 /* PairingView.swift */; };
+		FDD1D05F05B12BE19F9FFE8A /* ChatOptions.swift in Sources */ = {isa = PBXBuildFile; fileRef = F25B8B4A0CE41CAB9253C7FA /* ChatOptions.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -56,6 +57,7 @@
 		C4E1AD9917514126031A4DB8 /* SessionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionsView.swift; sourceTree = "<group>"; };
 		D5F0364D4907355408908C36 /* PinnedConnection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PinnedConnection.swift; sourceTree = "<group>"; };
 		E7EECACA8F5807F60C77D570 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		F25B8B4A0CE41CAB9253C7FA /* ChatOptions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatOptions.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -83,6 +85,7 @@
 				5E31A788CF1A82EA14DA7D61 /* Attachments.swift */,
 				0FC9D4809EB9C07FCEE5B766 /* BridgeClient.swift */,
 				890F6016F451E3FE61D7A4FA /* CCRemoteApp.swift */,
+				F25B8B4A0CE41CAB9253C7FA /* ChatOptions.swift */,
 				10045F87E99F9EF77A29E8D5 /* Discovery.swift */,
 				A681E93A31D50F019B0E85DA /* Info.plist */,
 				02EA2D9B92A184D002929975 /* Keychain.swift */,
@@ -212,6 +215,7 @@
 				BC5DCA01C94EE623A708D09F /* BridgeClient.swift in Sources */,
 				6282DC7352907C4104E04FE9 /* BuildInfo.swift in Sources */,
 				89DD1AAF116C5B2D22483BBE /* CCRemoteApp.swift in Sources */,
+				FDD1D05F05B12BE19F9FFE8A /* ChatOptions.swift in Sources */,
 				7BA9953571A9D1D19FF6E8D7 /* Discovery.swift in Sources */,
 				1FF7065643D86FB0A58C1B1D /* Keychain.swift in Sources */,
 				9E4E17EE723EE24FA2D4CFC9 /* MarkdownView.swift in Sources */,

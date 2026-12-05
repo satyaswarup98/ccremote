@@ -711,7 +711,29 @@ final class BridgeClient {
     }
 
     func loadRecentDirs() { send(["t": "recentDirs"]) }
-    func newSession(cwd: String, text: String) { send(["t": "newSession", "cwd": cwd, "text": text, "target": "vscode"]) }
+    func newSession(cwd: String, text: String, settings: ChatSettings = .init()) {
+        var m: [String: Any] = ["t": "newSession", "cwd": cwd, "text": text, "target": "vscode"]
+        if let v = settings.model { m["model"] = v }
+        if let v = settings.mode { m["mode"] = v }
+        if let v = settings.effort { m["effort"] = v }
+        send(m)
+    }
+
+    func saveSettings(_ settings: ChatSettings, for sessionId: String) {
+        var m: [String: Any] = ["t": "chatSettings", "sessionId": sessionId]
+        if let v = settings.model { m["model"] = v }
+        if let v = settings.mode { m["mode"] = v }
+        if let v = settings.effort { m["effort"] = v }
+        send(m)
+    }
+
+    /// Ends the chat's current turn (right away for chats the phone runs, at the next step otherwise).
+    func stop(_ sessionId: String) {
+        UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
+        send(["t": "stop", "sessionId": sessionId])
+    }
+
+    var modelChoices: [ModelChoice] { state?.models ?? [] }
 
     nonisolated static func urlHost(_ host: String) -> String {
         host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host

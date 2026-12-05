@@ -7,6 +7,7 @@ struct SessionDetailView: View {
     @State private var tab = Tab.chat
     @State private var draft = ""
     @State private var activeRequest: PendingRequest?
+    @State private var showSettings = false
     @AppStorage("terminalFontSize") private var fontSize: Double = 9.5
     @FocusState private var composerFocused: Bool
 
@@ -69,6 +70,20 @@ struct SessionDetailView: View {
         .toolbar {
             if let s = session {
                 ToolbarItem(placement: .principal) { SessionTitle(session: s) }
+                ToolbarItem(placement: .topBarTrailing) {
+                    HStack(spacing: 16) {
+                        if s.status == .working || s.status.needsYou {
+                            Button { client.stop(s.id) } label: {
+                                Image(systemName: s.stopping == true ? "stop.circle" : "stop.circle.fill")
+                                    .foregroundStyle(Theme.red)
+                            }
+                            .disabled(s.stopping == true)
+                            .accessibilityLabel("Stop")
+                        }
+                        Button { showSettings = true } label: { Image(systemName: "slider.horizontal.3") }
+                            .accessibilityLabel("Chat settings")
+                    }
+                }
                 if s.queued > 0 {
                     ToolbarItem(placement: .topBarTrailing) {
                         Menu {
@@ -84,6 +99,7 @@ struct SessionDetailView: View {
         }
         .onDisappear { client.unsubscribe(sessionId) }
         .sheet(item: $activeRequest) { req in RequestSheet(request: req) }
+        .sheet(isPresented: $showSettings) { if let s = session { ChatSettingsSheet(session: s) } }
     }
 }
 

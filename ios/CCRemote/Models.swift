@@ -11,6 +11,7 @@ struct BridgeState: Decodable {
     let port: Int?
     let addresses: [BridgeAddress]?
     let security: SecurityInfo?
+    let models: [ModelChoice]?
     let sessions: [SessionInfo]
     let pending: [PendingRequest]
 }
@@ -66,6 +67,8 @@ struct SessionInfo: Decodable, Identifiable, Hashable {
     let updatedAt: Double
     let queued: Int
     let holdingForPhone: Bool
+    let settings: ChatSettings?
+    let stopping: Bool?
 
     var updatedDate: Date { Date(timeIntervalSince1970: updatedAt / 1000) }
     var displayTitle: String { title ?? lastPrompt ?? "New session" }
@@ -139,6 +142,18 @@ struct TranscriptItem: Decodable, Identifiable, Hashable {
 struct BridgeAddress: Decodable, Hashable {
     let address: String
     let kind: String          // lan | internet (public IPv6, for mobile data)
+}
+
+/// Model / mode / effort for a chat; nil = the Mac's default.
+struct ChatSettings: Codable, Hashable {
+    var model: String?
+    var mode: String?
+    var effort: String?
+}
+
+struct ModelChoice: Decodable, Hashable, Identifiable {
+    let id: String
+    let label: String
 }
 
 struct SecurityInfo: Decodable, Hashable {

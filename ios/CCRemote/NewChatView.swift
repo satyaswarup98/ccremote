@@ -7,6 +7,7 @@ struct NewChatView: View {
     @Environment(\.dismiss) private var dismiss
     @State var folder: String?
     @State private var text = ""
+    @State private var settings = ChatSettings()
     @FocusState private var focused: Bool
 
     // Folders of the chats on screen first (most recent first), then the Mac's other recent folders.
@@ -25,6 +26,7 @@ struct NewChatView: View {
                         .lineLimit(3...8)
                         .focused($focused)
                 }
+                ChatOptionsSection(settings: $settings, models: client.modelChoices)
                 Section {
                     if folders.isEmpty {
                         HStack { ProgressView(); Text("Loading folders…").foregroundStyle(Theme.secondary) }
@@ -57,7 +59,7 @@ struct NewChatView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Start") {
                         guard let folder else { return }
-                        client.newSession(cwd: folder, text: text.trimmingCharacters(in: .whitespacesAndNewlines))
+                        client.newSession(cwd: folder, text: text.trimmingCharacters(in: .whitespacesAndNewlines), settings: settings)
                         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                         dismiss()
                     }
