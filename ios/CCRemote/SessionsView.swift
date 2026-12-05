@@ -7,6 +7,8 @@ struct SessionsView: View {
     @State private var showNotifications = false
     @State private var showAddMac = false
     @State private var activeRequest: PendingRequest?
+    /// New chat sheet; the value is the folder to preselect ("" = pick one).
+    @State private var newChatFolder: String?
 
     private var active: [SessionInfo] { client.sessions.filter { $0.status != .ended } }
     @State private var expanded: Set<String> = []
@@ -40,12 +42,14 @@ struct SessionsView: View {
                     ForEach(groups) { g in
                         if g.sessions.count == 1 {
                             NavigationLink(value: g.latest.id) { SessionRow(session: g.latest) }.buttonStyle(.plain)
+                                .contextMenu { newChatHere(g) }
                         } else {
                             SessionGroupCard(group: g, expanded: Binding(
                                 get: { expanded.contains(g.key) },
                                 set: { open in
                                     withAnimation(.snappy) { if open { expanded.insert(g.key) } else { expanded.remove(g.key) } }
                                 }))
+                            .contextMenu { newChatHere(g) }
                         }
                     }
                 }
@@ -74,6 +78,9 @@ struct SessionsView: View {
                 // One item, so iOS keeps both icons visible instead of folding them into a "…" menu.
                 ToolbarItem(placement: .topBarTrailing) {
                     HStack(spacing: 18) {
+                        Button { newChatFolder = "" } label: { Image(systemName: "square.and.pencil") }
+                            .accessibilityLabel("New chat")
+                            .disabled(client.connection != .connected)
                         MacStatusButton()
                         Button { showNotifications = true } label: {
                             Image(systemName: client.hasUnreadNotifications ? "bell.badge" : "bell")
@@ -95,6 +102,9 @@ struct SessionsView: View {
                 .presentationDragIndicator(.visible)
         }
         .sheet(item: $activeRequest) { req in RequestSheet(request: req) }
+        .sheet(isPresented: Binding(get: { newChatFolder != nil }, set: { if !$0 { newChatFolder = nil } })) {
+            NewChatView(folder: newChatFolder?.isEmpty == false ? newChatFolder : nil)
+        }
         // Right after pairing: suggest a two-step password if the Mac has none yet.
         .sheet(isPresented: Binding(
             get: { client.offerPasswordSetup && client.state != nil && !client.passwordSet && client.passwordPrompt == nil },
@@ -105,6 +115,12 @@ struct SessionsView: View {
             guard let id else { return }
             client.openSessionId = nil
             if path.last != id { path = [id] }
+        }
+    }
+
+    @ViewBuilder private func newChatHere(_ g: SessionGroup) -> some View {
+        if let cwd = g.latest.cwd {
+            Button { newChatFolder = cwd } label: { Label("New chat in \(g.latest.project)", systemImage: "square.and.pencil") }
         }
     }
 
