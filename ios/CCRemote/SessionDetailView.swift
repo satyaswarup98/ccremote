@@ -13,7 +13,6 @@ struct SessionDetailView: View {
 
     @State private var attachments: [Attachment] = []
     @State private var files: [FileAttachment] = []
-    @State private var attachOpen = false
 
     private func deliver(_ text: String, mode: BridgeClient.SendMode) {
         client.sendText(text, to: sessionId, mode: mode, images: attachments.map(\.jpeg), files: files)
@@ -55,18 +54,8 @@ struct SessionDetailView: View {
                     KeyBar(sessionId: sessionId, fontSize: $fontSize)
                 } else {
                     ChatTranscript(items: client.items, session: s)
-                        .overlay {
-                            // Behind the + pop-up: dim the chat; tapping it closes the pop-up.
-                            if attachOpen {
-                                Color.black.opacity(0.4)
-                                    .contentShape(Rectangle())
-                                    .onTapGesture { attachOpen = false }
-                                    .transition(.opacity)
-                            }
-                        }
-                        .animation(.easeOut(duration: 0.2), value: attachOpen)
                 }
-                Composer(session: s, draft: $draft, attachments: $attachments, files: $files, attachOpen: $attachOpen, focused: $composerFocused) {
+                Composer(session: s, draft: $draft, attachments: $attachments, files: $files, focused: $composerFocused) {
                     let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !text.isEmpty || !attachments.isEmpty || !files.isEmpty else { return }
                     // The Mac decides: reply to a waiting turn, type into the terminal or VS Code, or queue.
@@ -526,12 +515,11 @@ struct Composer: View {
     @Binding var draft: String
     @Binding var attachments: [Attachment]
     @Binding var files: [FileAttachment]
-    /// The + pop-up is open (the chat behind it is dimmed by the page).
-    @Binding var attachOpen: Bool
     var focused: FocusState<Bool>.Binding
     let send: () -> Void
     @Environment(BridgeClient.self) private var client
     @State private var voice = VoiceInput()
+    @State private var attachOpen = false
     @State private var showFiles = false
     @State private var showLibrary = false
     @State private var showCamera = false
@@ -539,49 +527,41 @@ struct Composer: View {
 
     private var ended: Bool { session.status == .ended }
 
+    // The send button is hidden while recording: the stop button is the one action then.
     private var canSend: Bool {
-        !ended && (!draft.trimmingCharacters(in: .whitespaces).isEmpty || !attachments.isEmpty || !files.isEmpty)
+        !ended && !voice.isActive && (!draft.trimmingCharacters(in: .whitespaces).isEmpty || !attachments.isEmpty || !files.isEmpty)
     }
 
     private var hint: String {
-        if session.status == .ended { return "Session ended" }
+        if ended { return "Session ended" }
         if session.holdingForPhone { return "Reply to Claude…" }
         if session.hasMirror { return "Type into the terminal…" }
-        if session.status == .working { return "Message Claude (it reads it at its next step)…" }
-        if session.entrypoint == "phone" { return "Message Claude…" }
-        if session.isVSCode { return "Message Claude (sent into VS Code)…" }
         return "Message Claude…"
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             if !attachments.isEmpty || !files.isEmpty { AttachmentStrip(attachments: $attachments, files: $files).padding(.horizontal, 16) }
-            GlassEffectContainer(spacing: 10) {
-                HStack(alignment: .bottom, spacing: 10) {
-                    inputBox
-                    if canSend {
-                        Button {
-                            if voice.isActive { voice.abort() }
-                            attachOpen = false
-                            send()
-                        } label: {
-                            Image(systemName: "arrow.up")
-                                .font(.system(size: 17, weight: .bold))
-                                .frame(width: 46, height: 46)
-                                .foregroundStyle(.white)
-                                .glassEffect(.clear.tint(Theme.accent.opacity(0.9)).interactive(), in: Circle())
-                        }
-                        .accessibilityLabel("Send")
-                        .transition(.scale(scale: 0.3).combined(with: .opacity))
+            HStack(alignment: .bottom, spacing: 10) {
+                inputBox
+                if canSend {
+                    Button(action: send) {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 18, weight: .bold))
+                            .frame(width: BarMetrics.height, height: BarMetrics.height)
+                            .foregroundStyle(.white)
+                            .glassEffect(.clear.tint(Theme.accent.opacity(0.9)).interactive(), in: Circle())
                     }
+                    .accessibilityLabel("Send")
+                    .transition(.scale(scale: 0.4).combined(with: .opacity))
                 }
             }
             .padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 12)
         }
-        .animation(.spring(response: 0.38, dampingFraction: 0.75), value: canSend)
+        .animation(.spring(response: 0.36, dampingFraction: 0.8), value: canSend)
         .animation(.snappy, value: focused.wrappedValue)
         .animation(.snappy, value: attachments.count + files.count)
-        .animation(.spring(response: 0.42, dampingFraction: 0.78), value: voice.isListening)
+        .animation(.spring(response: 0.4, dampingFraction: 0.82), value: voice.isListening)
         .fileImporter(isPresented: $showFiles, allowedContentTypes: FileAttachment.pickerTypes, allowsMultipleSelection: true) { result in
             guard case .success(let urls) = result else { return }
             addFiles(urls)
@@ -601,16 +581,12 @@ struct Composer: View {
         .fullScreenCover(isPresented: $showCamera) {
             CameraPicker { img in if let a = Attachment(img) { attachments.append(a) } }.ignoresSafeArea()
         }
-        // The words you speak land in the message as you go.
-        .onChange(of: voice.transcript) { _, text in
-            guard voice.isActive else { return }
-            draft = voice.merged(with: text)
-        }
-        .onChange(of: focused.wrappedValue) { _, on in if on { attachOpen = false } }
-        .onDisappear { voice.abort(); attachOpen = false }
+        // Every update of the dictated text goes straight into the message, so none of it is lost.
+        .onAppear { voice.onText = { text in draft = voice.merged(with: text) } }
+        .onDisappear { voice.abort() }
     }
 
-    // The box: + on the left, the text, the mic on the right. While recording it becomes the recording panel.
+    // One box: + at the left, the text, the mic at the right. While recording the box becomes the recording panel.
     private var inputBox: some View {
         Group {
             if voice.isListening {
@@ -622,38 +598,26 @@ struct Composer: View {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     voice.finish()
                 })
-                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                .transition(.opacity)
             } else {
-                HStack(alignment: .bottom, spacing: 2) {
+                HStack(alignment: .bottom, spacing: 0) {
                     plusButton
                     TextField(hint, text: $draft, axis: .vertical)
                         .lineLimit(1...6)
                         .focused(focused)
-                        .padding(.vertical, 10).padding(.horizontal, 4)
+                        .padding(.vertical, 9).padding(.horizontal, 4)
+                        .frame(minHeight: BarMetrics.button)
+                        .frame(maxWidth: .infinity)
                         .disabled(ended)
                     micButton
                 }
-                .padding(5)
+                .padding(BarMetrics.inset)
                 .transition(.opacity)
             }
         }
         .glassEffect(session.holdingForPhone || voice.isListening
-                     ? .clear.tint(Theme.accent.opacity(0.22)).interactive() : .clear.interactive(),
-                     in: RoundedRectangle(cornerRadius: 26, style: .continuous))
-        .overlay(alignment: .topLeading) {
-            if attachOpen && !voice.isActive {
-                AttachPopup(
-                    cameraAvailable: UIImagePickerController.isSourceTypeAvailable(.camera),
-                    photosFull: attachments.count >= 4,
-                    filesFull: files.count >= FileAttachment.maxFiles,
-                    photos: { attachOpen = false; showLibrary = true },
-                    camera: { attachOpen = false; showCamera = true },
-                    files: { attachOpen = false; showFiles = true })
-                .alignmentGuide(.top) { $0[.bottom] + 12 }
-                .transition(.scale(scale: 0.3, anchor: .bottomLeading).combined(with: .opacity))
-            }
-        }
-        .animation(.spring(response: 0.42, dampingFraction: 0.72), value: attachOpen)
+                     ? .clear.tint(Theme.accent.opacity(0.18)).interactive() : .clear.interactive(),
+                     in: RoundedRectangle(cornerRadius: BarMetrics.radius, style: .continuous))
     }
 
     private var plusButton: some View {
@@ -661,27 +625,34 @@ struct Composer: View {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             focused.wrappedValue = false
             hideKeyboard()
-            attachOpen.toggle()
+            attachOpen = true
         } label: {
             Image(systemName: "plus")
-                .font(.system(size: 18, weight: .semibold))
-                .frame(width: 36, height: 36)
-                .foregroundStyle(attachOpen ? Theme.accent : Theme.text)
-                .background(Circle().fill(Theme.text.opacity(attachOpen ? 0.16 : 0.08)))
-                .rotationEffect(.degrees(attachOpen ? 135 : 0))
-                .animation(.spring(response: 0.4, dampingFraction: 0.6), value: attachOpen)
+                .font(.system(size: 20, weight: .medium))
+                .frame(width: BarMetrics.button, height: BarMetrics.button)
+                .foregroundStyle(Theme.text.opacity(0.85))
+                .contentShape(Circle())
         }
         .disabled(ended)
         .accessibilityLabel("Attach")
+        .popover(isPresented: $attachOpen, attachmentAnchor: .point(.top), arrowEdge: .bottom) {
+            AttachPopup(
+                cameraAvailable: UIImagePickerController.isSourceTypeAvailable(.camera),
+                photosFull: attachments.count >= 4,
+                filesFull: files.count >= FileAttachment.maxFiles,
+                photos: { attachOpen = false; showLibrary = true },
+                camera: { attachOpen = false; showCamera = true },
+                files: { attachOpen = false; showFiles = true })
+        }
     }
 
     private var micButton: some View {
         Button(action: startVoice) {
-            Image(systemName: voice.state == .starting ? "ellipsis" : "mic.fill")
-                .font(.system(size: 16, weight: .semibold))
-                .frame(width: 36, height: 36)
-                .foregroundStyle(Theme.text)
-                .background(Circle().fill(Theme.text.opacity(0.08)))
+            Image(systemName: "mic.fill")
+                .font(.system(size: 18, weight: .medium))
+                .frame(width: BarMetrics.button, height: BarMetrics.button)
+                .foregroundStyle(Theme.text.opacity(voice.state == .starting ? 0.4 : 0.85))
+                .contentShape(Circle())
                 .symbolEffect(.pulse, isActive: voice.state == .starting)
         }
         .disabled(ended || voice.state == .starting)
