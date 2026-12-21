@@ -5,43 +5,102 @@ import Observation
 
 /// Builds the whole dictated text out of the recogniser's results.
 ///
-/// The speech engine's transcript is not always cumulative: after a pause (or when its time limit ends a
-/// part) it can start over with only the new words. Keeping only its latest transcript loses everything
-/// said before the pause, so earlier parts are committed here and the new ones added after them.
+/// Each result is the recogniser's current "window" of what it heard, not the whole recording: the window
+/// grows word by word, the last words get rewritten, the front of it drops off as time passes, and after a
+/// long pause it can start again from nothing. Each new window is therefore compared with the previous one
+/// to see which of these happened, and the text is built from the words that have dropped off plus the
+/// current window. (Appending every window, or keeping only the latest one, repeats or loses sentences.)
 struct TranscriptAccumulator {
-    private(set) var committed = ""
-    private(set) var current = ""
-    private var currentStart: TimeInterval?
+    private(set) var base: [String] = []     // words that have dropped out of the window: final
+    private(set) var window: [String] = []   // the recogniser's current window
 
-    var text: String { Self.join(committed, current) }
+    var text: String { (base + window).joined(separator: " ") }
 
-    /// `start` is when the first recognised word begins, in seconds from the start of that recognition.
-    mutating func update(_ new: String, start: TimeInterval?) {
-        guard !new.isEmpty else { return }
-        if !current.isEmpty, startsNewPart(new, start: start) { commit() }
-        current = new
-        if currentStart == nil { currentStart = start }
+    mutating func update(_ new: String) {
+        let words = new.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !words.isEmpty else { return }
+        guard !window.isEmpty else { window = words; return }
+        let old = window
+        if Self.isRevision(old, words) { window = words; return }                       // same window, grown or reworded
+        if let cut = Self.slideCut(old, words) { base += old[..<cut]; window = words; return }   // front dropped off
+        if words.count >= old.count { window = words; return }                          // grew with nothing in common: a rewrite
+        base += old; window = words                                                       // started over after a pause
     }
 
-    /// The running part is finished: keep it, and the next words start a new part.
-    mutating func commit() {
-        committed = Self.join(committed, current)
-        current = ""
-        currentStart = nil
+    /// The running window is finished (the recogniser ended a part): keep it.
+    mutating func commit() { base += window; window = [] }
+
+    // MARK: Comparing windows
+
+    private static func key(_ w: String) -> String {
+        w.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.symbols))
     }
 
-    private func startsNewPart(_ new: String, start: TimeInterval?) -> Bool {
-        // The first word now begins well after where it used to: the earlier words are gone from the transcript.
-        if let start, let first = currentStart, start > first + 1.5 { return true }
-        // Otherwise: a much shorter text that doesn't begin like the old one.
-        let common = zip(current.lowercased(), new.lowercased()).prefix { $0 == $1 }.count
-        return common < 3 && new.count < current.count / 2
+    /// 2 = same word, 1 = one is the start of the other ("eva" / "evaluation"), -1 = different.
+    private static func score(_ a: String, _ b: String) -> Int {
+        if a == b { return 2 }
+        if min(a.count, b.count) >= 3, a.hasPrefix(b) || b.hasPrefix(a) { return 1 }
+        return -1
     }
 
-    static func join(_ a: String, _ b: String) -> String {
-        if a.isEmpty { return b }
-        if b.isEmpty { return a }
-        return a.last?.isWhitespace == true ? a + b : a + " " + b
+    /// New window starts like the old one (same words from the front, a few reworded): it is the same window.
+    static func isRevision(_ old: [String], _ new: [String]) -> Bool {
+        guard new.count + 3 >= old.count else { return false }      // a big drop in length is a restart, not a rewording
+        let a = old.prefix(150).map(key), b = new.prefix(150).map(key)
+        // It must begin where the old one did. If the front has dropped off instead, that is a slide (below);
+        // treating it as a rewording would lose the words that dropped off.
+        // Common words match by chance, so the first two words must both agree (when there are two).
+        guard score(a[0], b[0]) > 0, a.count < 2 || b.count < 2 || score(a[1], b[1]) > 0 else { return false }
+        let n = a.count, m = b.count
+        var f = Array(repeating: Array(repeating: 0, count: m + 1), count: n + 1)
+        var hit = Array(repeating: Array(repeating: 0, count: m + 1), count: n + 1)   // matches on the best path
+        for i in 0...n { f[i][0] = -i }
+        for j in 0...m { f[0][j] = -j }
+        for i in 1...max(n, 1) where n > 0 {
+            for j in 1...max(m, 1) where m > 0 {
+                let s = score(a[i - 1], b[j - 1])
+                let diag = f[i - 1][j - 1] + s, up = f[i - 1][j] - 1, left = f[i][j - 1] - 1
+                if diag >= up && diag >= left { f[i][j] = diag; hit[i][j] = hit[i - 1][j - 1] + (s > 0 ? 1 : 0) }
+                else if up >= left { f[i][j] = up; hit[i][j] = hit[i - 1][j] }
+                else { f[i][j] = left; hit[i][j] = hit[i][j - 1] }
+            }
+        }
+        // One of the two texts is used up; the other may continue (it grew, or shrank a little).
+        var best = (score: Int.min, hits: 0)
+        for j in 0...m where f[n][j] > best.score { best = (f[n][j], hit[n][j]) }
+        for i in 0...n where f[i][m] > best.score { best = (f[i][m], hit[i][m]) }
+        return best.hits >= 1 && best.hits * 2 >= min(n, m)
+    }
+
+    /// New window begins where the old one ends (the front of the old one dropped off). Returns how many
+    /// words of the old window are gone from the new one.
+    static func slideCut(_ old: [String], _ new: [String]) -> Int? {
+        let a = old.suffix(700).map(key), b = new.prefix(700).map(key)
+        let skipped = old.count - a.count
+        let n = a.count, m = b.count
+        guard n > 0, m > 0 else { return nil }
+        // Overlap alignment: some tail of the old window against the start of the new one.
+        var f = Array(repeating: Array(repeating: 0, count: m + 1), count: n + 1)
+        for j in 1...m { f[0][j] = -j }                       // the new window must start the overlap
+        for i in 1...n {                                       // …but the old one may start anywhere
+            for j in 1...m {
+                f[i][j] = max(f[i - 1][j - 1] + score(a[i - 1], b[j - 1]), f[i - 1][j] - 1, f[i][j - 1] - 1)
+            }
+        }
+        var j = 1
+        for k in 1...m where f[n][k] > f[n][j] { j = k }
+        // Walk back to see where the overlap starts and how much of it really matched.
+        var i = n, hits = 0, cols = 0
+        while i > 0 && j > 0 {
+            let s = score(a[i - 1], b[j - 1])
+            if f[i][j] == f[i - 1][j - 1] + s { if s > 0 { hits += 1 }; i -= 1; j -= 1 }
+            else if f[i][j] == f[i - 1][j] - 1 { i -= 1 }
+            else { j -= 1 }
+            cols += 1
+        }
+        let overlapOld = n - i
+        guard hits >= 3 || (hits == 2 && cols <= 3), hits * 2 >= overlapOld else { return nil }
+        return skipped + i
     }
 }
 
@@ -90,7 +149,12 @@ final class VoiceInput {
     private var ticker: Task<Void, Never>?
     private var finishTimer: Task<Void, Never>?
 
-    func merged(with text: String) -> String { TranscriptAccumulator.join(base, text) }
+    /// The message as it should read: what was there before recording, then what was dictated.
+    func merged(with text: String) -> String {
+        if base.isEmpty { return text }
+        if text.isEmpty { return base }
+        return base.last?.isWhitespace == true ? base + text : base + " " + text
+    }
 
     // MARK: Start
 
@@ -159,10 +223,9 @@ final class VoiceInput {
         box.set(request)
         task = recognizer.recognitionTask(with: request) { [weak self] result, err in
             let text = result?.bestTranscription.formattedString
-            let start = result?.bestTranscription.segments.first?.timestamp
             let final = result?.isFinal ?? false
             let failed = err != nil
-            Task { @MainActor in self?.heard(text, start: start, final: final, failed: failed, part: mine) }
+            Task { @MainActor in self?.heard(text, final: final, failed: failed, part: mine) }
         }
     }
 
@@ -206,9 +269,9 @@ final class VoiceInput {
 
     // MARK: Results
 
-    private func heard(_ text: String?, start: TimeInterval?, final: Bool, failed: Bool, part: Int) {
+    private func heard(_ text: String?, final: Bool, failed: Bool, part: Int) {
         guard isActive, part == generation else { return }
-        if let text { acc.update(text, start: start) }
+        if let text { acc.update(text) }
         publish()
         guard final || failed else { return }
         // This part is over (a pause, the time limit, or an error). Keep its words.
