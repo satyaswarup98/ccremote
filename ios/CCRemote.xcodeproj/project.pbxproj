@@ -25,6 +25,7 @@
 		9E4E17EE723EE24FA2D4CFC9 /* MarkdownView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F438795BF49D8EDF59DF0B5 /* MarkdownView.swift */; };
 		AD87405843CDF8F842B1BE13 /* Pinning.swift in Sources */ = {isa = PBXBuildFile; fileRef = 178CACC5858F4D524DA93BAD /* Pinning.swift */; };
 		B0248CD855DC7DBAAA4BB137 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5B2D6EF983748E33690D2CA /* Theme.swift */; };
+		B12CACEEED5AABAEDDCAC1B7 /* VoiceInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02BD15B8162E103A540184E9 /* VoiceInput.swift */; };
 		BC5DCA01C94EE623A708D09F /* BridgeClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FC9D4809EB9C07FCEE5B766 /* BridgeClient.swift */; };
 		C79EF282DED5C04A515553D2 /* SessionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C4E1AD9917514126031A4DB8 /* SessionsView.swift */; };
 		D831671DB4C73A237060D04E /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7EECACA8F5807F60C77D570 /* SettingsView.swift */; };
@@ -33,6 +34,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		02BD15B8162E103A540184E9 /* VoiceInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceInput.swift; sourceTree = "<group>"; };
 		02EA2D9B92A184D002929975 /* Keychain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Keychain.swift; sourceTree = "<group>"; };
 		0FC9D4809EB9C07FCEE5B766 /* BridgeClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BridgeClient.swift; sourceTree = "<group>"; };
 		10045F87E99F9EF77A29E8D5 /* Discovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Discovery.swift; sourceTree = "<group>"; };
@@ -103,6 +105,7 @@
 				E7EECACA8F5807F60C77D570 /* SettingsView.swift */,
 				7CF0F311975C19E041DFE3F1 /* ShareText.swift */,
 				A5B2D6EF983748E33690D2CA /* Theme.swift */,
+				02BD15B8162E103A540184E9 /* VoiceInput.swift */,
 				9ED2AD2EA03A6D4E8A592CDD /* Generated */,
 			);
 			path = CCRemote;
@@ -232,6 +235,7 @@
 				D831671DB4C73A237060D04E /* SettingsView.swift in Sources */,
 				433C69F4B01C0BA9BD3058FC /* ShareText.swift in Sources */,
 				B0248CD855DC7DBAAA4BB137 /* Theme.swift in Sources */,
+				B12CACEEED5AABAEDDCAC1B7 /* VoiceInput.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

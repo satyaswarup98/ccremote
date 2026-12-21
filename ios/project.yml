@@ -48,6 +48,8 @@ targets:
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UIUserInterfaceStyle: Dark
         NSCameraUsageDescription: CC Remote uses the camera when you choose Take Photo to send a picture to Claude.
+        NSMicrophoneUsageDescription: CC Remote listens when you tap the microphone, to type what you say into your message.
+        NSSpeechRecognitionUsageDescription: CC Remote turns what you say into text for your message when you tap the microphone.
         NSLocalNetworkUsageDescription: CC Remote connects to the bridge on your Mac to control your Claude Code sessions.
         NSBonjourServices: [_ccremote._tcp]
         NSAppTransportSecurity:

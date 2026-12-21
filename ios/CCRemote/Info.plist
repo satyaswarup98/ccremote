@@ -48,6 +48,10 @@
 	<string>CC Remote uses the camera when you choose Take Photo to send a picture to Claude.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>CC Remote connects to the bridge on your Mac to control your Claude Code sessions.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>CC Remote listens when you tap the microphone, to type what you say into your message.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>CC Remote turns what you say into text for your message when you tap the microphone.</string>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>
