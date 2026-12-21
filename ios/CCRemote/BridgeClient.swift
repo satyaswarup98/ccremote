@@ -86,6 +86,7 @@ final class BridgeClient {
         var status: Status
         var note: String?
         var images: [Data] = []
+        var files: [FileAttachment]? = nil   // optional so messages saved by older builds still load
         var at = Date()
         var lastTry: Date? = nil   // last time it was actually handed to a live connection
     }
@@ -125,9 +126,17 @@ final class BridgeClient {
         outgoing[i].lastTry = connection == .connected ? Date() : nil
         saveOutgoing()
         guard connection == .connected else { if !suspended && socket == nil { connect() }; return }
-        var m: [String: Any] = ["t": "send", "sessionId": o.sessionId, "text": o.text, "mode": "auto", "clientId": o.id]
+        send(Self.sendMessage(o))
+    }
+
+    /// The wire message for an outgoing item (first send, retry and resend after reconnecting).
+    private static func sendMessage(_ o: Outgoing, mode: String = "auto") -> [String: Any] {
+        var m: [String: Any] = ["t": "send", "sessionId": o.sessionId, "text": o.text, "mode": mode, "clientId": o.id]
         if !o.images.isEmpty { m["images"] = o.images.map { $0.base64EncodedString() } }
-        send(m)
+        if let files = o.files, !files.isEmpty {
+            m["files"] = files.map { ["name": $0.name, "data": $0.data.base64EncodedString()] }
+        }
+        return m
     }
 
     func dismissOutgoing(_ o: Outgoing) { outgoing.removeAll { $0.id == o.id }; saveOutgoing() }
@@ -431,9 +440,7 @@ final class BridgeClient {
         var changed = false
         for i in outgoing.indices where outgoing[i].status == .sending {
             let o = outgoing[i]
-            var m: [String: Any] = ["t": "send", "sessionId": o.sessionId, "text": o.text, "mode": "auto", "clientId": o.id]
-            if !o.images.isEmpty { m["images"] = o.images.map { $0.base64EncodedString() } }
-            send(m)
+            send(Self.sendMessage(o))
             outgoing[i].lastTry = Date()
             changed = true
         }
@@ -664,17 +671,20 @@ final class BridgeClient {
 
     enum SendMode: String { case auto, vscode, fork, queue }
 
-    func sendText(_ text: String, to sessionId: String, mode: SendMode = .auto, images: [Data] = []) {
+    func sendText(_ text: String, to sessionId: String, mode: SendMode = .auto, images: [Data] = [], files: [FileAttachment] = []) {
         let id = UUID().uuidString
-        // The Mac sends this text when only images are attached; matching it later replaces the local bubble.
-        let shown = text.isEmpty && !images.isEmpty ? "Please look at the attached image." : text
-        outgoing.append(Outgoing(id: id, sessionId: sessionId, text: shown, status: .sending,
-                                 note: nil, images: images, lastTry: connection == .connected ? Date() : nil))
+        // The Mac writes this text when only attachments are sent; matching it later replaces the local bubble.
+        let shown = text.isEmpty && (!images.isEmpty || !files.isEmpty)
+            ? defaultAttachmentText(images: images.count, files: files.count) : text
+        let item = Outgoing(id: id, sessionId: sessionId, text: shown, status: .sending,
+                            note: nil, images: images, files: files.isEmpty ? nil : files,
+                            lastTry: connection == .connected ? Date() : nil)
+        outgoing.append(item)
         saveOutgoing()
         // Not connected right now: it's sent as soon as the connection is back (flushOutgoing).
         guard connection == .connected else { if !suspended && socket == nil { connect() }; return }
-        var m: [String: Any] = ["t": "send", "sessionId": sessionId, "text": text, "mode": mode.rawValue, "clientId": id]
-        if !images.isEmpty { m["images"] = images.map { $0.base64EncodedString() } }
+        var m = Self.sendMessage(item, mode: mode.rawValue)
+        m["text"] = text   // the Mac adds the default wording itself
         send(m)
     }
 

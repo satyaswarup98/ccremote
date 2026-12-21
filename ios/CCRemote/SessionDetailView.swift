@@ -12,10 +12,12 @@ struct SessionDetailView: View {
     @FocusState private var composerFocused: Bool
 
     @State private var attachments: [Attachment] = []
+    @State private var files: [FileAttachment] = []
 
     private func deliver(_ text: String, mode: BridgeClient.SendMode) {
-        client.sendText(text, to: sessionId, mode: mode, images: attachments.map(\.jpeg))
+        client.sendText(text, to: sessionId, mode: mode, images: attachments.map(\.jpeg), files: files)
         attachments = []
+        files = []
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         // Dictation can write its text back into the field after we clear it, so end editing first
         // (which stops dictation), clear, and clear again once the keyboard has settled.
@@ -53,9 +55,9 @@ struct SessionDetailView: View {
                 } else {
                     ChatTranscript(items: client.items, session: s)
                 }
-                Composer(session: s, draft: $draft, attachments: $attachments, focused: $composerFocused) {
+                Composer(session: s, draft: $draft, attachments: $attachments, files: $files, focused: $composerFocused) {
                     let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !text.isEmpty || !attachments.isEmpty else { return }
+                    guard !text.isEmpty || !attachments.isEmpty || !files.isEmpty else { return }
                     // The Mac decides: reply to a waiting turn, type into the terminal or VS Code, or queue.
                     deliver(text, mode: .auto)
                 }
@@ -280,6 +282,12 @@ struct UserBubble: View {
                         .padding(.horizontal, 12).padding(.vertical, 7)
                         .glassPanel(cornerRadius: 14, tint: Theme.accent.opacity(0.25))
                 }
+                ForEach(Array(parts.files.enumerated()), id: \.offset) { _, name in
+                    Label(name, systemImage: FileAttachment(name: name, data: Data()).icon)
+                        .font(.caption.weight(.semibold)).lineLimit(1)
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .glassPanel(cornerRadius: 14, tint: Theme.accent.opacity(0.25))
+                }
                 Text(parts.text)
                     .font(.subheadline)
                     .textSelection(.enabled)
@@ -313,6 +321,12 @@ struct OutgoingBubble: View {
                             }
                         }
                     }
+                }
+                ForEach(item.files ?? []) { f in
+                    Label(f.name, systemImage: f.icon)
+                        .font(.caption.weight(.semibold)).lineLimit(1)
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .glassPanel(cornerRadius: 14, tint: Theme.accent.opacity(0.25))
                 }
                 Text(item.text)
                     .font(.subheadline)
@@ -500,14 +514,17 @@ struct Composer: View {
     let session: SessionInfo
     @Binding var draft: String
     @Binding var attachments: [Attachment]
+    @Binding var files: [FileAttachment]
     var focused: FocusState<Bool>.Binding
     let send: () -> Void
+    @Environment(BridgeClient.self) private var client
+    @State private var showFiles = false
     @State private var showLibrary = false
     @State private var showCamera = false
     @State private var picked: [PhotosPickerItem] = []
 
     private var canSend: Bool {
-        session.status != .ended && (!draft.trimmingCharacters(in: .whitespaces).isEmpty || !attachments.isEmpty)
+        session.status != .ended && (!draft.trimmingCharacters(in: .whitespaces).isEmpty || !attachments.isEmpty || !files.isEmpty)
     }
 
     private var hint: String {
@@ -522,14 +539,18 @@ struct Composer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-        if !attachments.isEmpty { AttachmentStrip(attachments: $attachments).padding(.horizontal, 16) }
+        if !attachments.isEmpty || !files.isEmpty { AttachmentStrip(attachments: $attachments, files: $files).padding(.horizontal, 16) }
         GlassEffectContainer(spacing: 10) {
         HStack(alignment: .bottom, spacing: 10) {
             Menu {
                 Button { showLibrary = true } label: { Label("Photo Library", systemImage: "photo.on.rectangle") }
+                    .disabled(attachments.count >= 4)
                 if UIImagePickerController.isSourceTypeAvailable(.camera) {
                     Button { showCamera = true } label: { Label("Take Photo", systemImage: "camera") }
+                        .disabled(attachments.count >= 4)
                 }
+                Button { showFiles = true } label: { Label("Files (PDF, Word, text)", systemImage: "doc") }
+                    .disabled(files.count >= FileAttachment.maxFiles)
             } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 18, weight: .semibold))
@@ -537,8 +558,8 @@ struct Composer: View {
                     .foregroundStyle(Theme.text)
                     .glassEffect(.clear.interactive(), in: Circle())
             }
-            .disabled(session.status == .ended || attachments.count >= 4)
-            .accessibilityLabel("Attach image")
+            .disabled(session.status == .ended)
+            .accessibilityLabel("Attach")
             TextField(hint, text: $draft, axis: .vertical)
                 .lineLimit(1...6)
                 .focused(focused)
@@ -559,7 +580,11 @@ struct Composer: View {
         .padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 12)
         }
         .animation(.snappy, value: focused.wrappedValue)
-        .animation(.snappy, value: attachments.count)
+        .animation(.snappy, value: attachments.count + files.count)
+        .fileImporter(isPresented: $showFiles, allowedContentTypes: FileAttachment.pickerTypes, allowsMultipleSelection: true) { result in
+            guard case .success(let urls) = result else { return }
+            addFiles(urls)
+        }
         .photosPicker(isPresented: $showLibrary, selection: $picked, maxSelectionCount: max(1, 4 - attachments.count), matching: .images)
         .onChange(of: picked) { _, items in
             guard !items.isEmpty else { return }
@@ -574,6 +599,27 @@ struct Composer: View {
         }
         .fullScreenCover(isPresented: $showCamera) {
             CameraPicker { img in if let a = Attachment(img) { attachments.append(a) } }.ignoresSafeArea()
+        }
+    }
+}
+
+extension Composer {
+    /// Reads the chosen documents. Anything too big, or past the limit, is skipped with a message.
+    func addFiles(_ urls: [URL]) {
+        var problems: [String] = []
+        for url in urls {
+            let name = url.lastPathComponent
+            guard files.count < FileAttachment.maxFiles else { problems.append("only \(FileAttachment.maxFiles) files per message"); break }
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            if size > FileAttachment.maxFileBytes { problems.append("\(name) is over 10 MB"); continue }
+            guard let data = try? Data(contentsOf: url), !data.isEmpty else { problems.append("couldn't read \(name)"); continue }
+            if files.reduce(0, { $0 + $1.data.count }) + data.count > FileAttachment.maxTotalBytes { problems.append("\(name) would make the message over 12 MB"); continue }
+            files.append(FileAttachment(name: name, data: data))
+        }
+        if !problems.isEmpty {
+            client.toast = .init(text: "Not attached: " + problems.joined(separator: "; ") + ".", isError: true)
         }
     }
 }

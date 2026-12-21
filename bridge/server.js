@@ -14,6 +14,7 @@ import {
 import { TranscriptTail, toolSummary, PHONE_PREFIX } from './lib/transcript.js';
 import { macIdleSeconds, macLocked, findClaudeBinary, term, hostName, vscodeSubmit, vscodeWindowTitles, checkPermissions, claudeEnvFromVSCode, publicIPv6 } from './lib/system.js';
 import * as security from './lib/security.js';
+import { saveFiles } from './lib/files.js';
 
 ensureStateDir();
 let config = loadConfig();
@@ -1025,9 +1026,17 @@ async function onPhoneMessage(ws, c, m) {
       const s = sessions.get(m.sessionId);
       // Images from the phone are saved on the Mac and passed to Claude as file paths it can open.
       const paths = saveUploads(m.images);
+      // Files (PDF, Word, text) are saved the same way; the default wording must match the phone's (BridgeClient.defaultText).
+      const { saved: files, skipped } = await saveFiles(m.files, UPLOADS_DIR, log);
+      if (skipped.length) toast(ws, `Not sent: ${skipped.join('; ')}.`, 'error');
       let text = String(m.text ?? '').trim();
-      if (paths.length) {
-        text = `${text || 'Please look at the attached image.'}\n\n${paths.map(p => `[Image attached from my phone: ${p}]`).join('\n')}`;
+      if (paths.length || files.length) {
+        const fallback = files.length && !paths.length ? 'Please look at the attached file.'
+          : paths.length && !files.length ? 'Please look at the attached image.' : 'Please look at the attachments.';
+        text = `${text || fallback}\n\n${[
+          ...paths.map(p => `[Image attached from my phone: ${p}]`),
+          ...files.map(f => `[File attached from my phone: ${f.path} (${f.note})]`),
+        ].join('\n')}`;
       }
       if (!s || !text) return;
       // The phone resends messages after a reconnect; one this bridge already took is never delivered twice.
