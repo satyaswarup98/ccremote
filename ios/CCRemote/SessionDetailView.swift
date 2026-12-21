@@ -55,15 +55,21 @@ struct SessionDetailView: View {
                 } else {
                     ChatTranscript(items: client.items, session: s)
                 }
+            } else {
+                ContentUnavailableView("Session not found", systemImage: "questionmark.folder",
+                                       description: Text("It may have ended, or the bridge restarted."))
+            }
+        }
+        // The message bar sits in the screen's bottom edge, so the chat scrolls behind it and fades out
+        // softly there, the same way it does under the top bar.
+        .safeAreaBar(edge: .bottom, spacing: 0) {
+            if let s = session {
                 Composer(session: s, draft: $draft, attachments: $attachments, files: $files, focused: $composerFocused) {
                     let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !text.isEmpty || !attachments.isEmpty || !files.isEmpty else { return }
                     // The Mac decides: reply to a waiting turn, type into the terminal or VS Code, or queue.
                     deliver(text, mode: .auto)
                 }
-            } else {
-                ContentUnavailableView("Session not found", systemImage: "questionmark.folder",
-                                       description: Text("It may have ended, or the bridge restarted."))
             }
         }
         .appBackground()
@@ -240,6 +246,7 @@ struct ChatTranscript: View {
             }
         }
         .animation(.easeInOut(duration: 0.25), value: client.itemsLoaded)
+        .scrollEdgeEffectStyle(.soft, for: .bottom)
         .scrollPosition($position)
         .defaultScrollAnchor(.bottom)
         // Follow new replies only while you're at the bottom; scrolling up to read isn't interrupted.
