@@ -549,23 +549,9 @@ struct Composer: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             if !attachments.isEmpty || !files.isEmpty { AttachmentStrip(attachments: $attachments, files: $files).padding(.horizontal, 16) }
-            HStack(alignment: .bottom, spacing: 10) {
-                inputBox
-                if canSend {
-                    Button(action: send) {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 18, weight: .bold))
-                            .frame(width: BarMetrics.height, height: BarMetrics.height)
-                            .foregroundStyle(.white)
-                            .glassEffect(.clear.tint(Theme.accent.opacity(0.9)).interactive(), in: Circle())
-                    }
-                    .accessibilityLabel("Send")
-                    .transition(.scale(scale: 0.4).combined(with: .opacity))
-                }
-            }
-            .padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 12)
+            inputBox
+                .padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 12)
         }
-        .animation(.spring(response: 0.36, dampingFraction: 0.8), value: canSend)
         .animation(.snappy, value: focused.wrappedValue)
         .animation(.snappy, value: attachments.count + files.count)
         .animation(.spring(response: 0.4, dampingFraction: 0.82), value: voice.isListening)
@@ -617,6 +603,7 @@ struct Composer: View {
                         .frame(maxWidth: .infinity)
                         .disabled(ended)
                     micButton
+                    sendButton
                 }
                 .padding(BarMetrics.inset)
                 .transition(.opacity)
@@ -651,6 +638,23 @@ struct Composer: View {
                 camera: { attachOpen = false; showCamera = true },
                 files: { attachOpen = false; showFiles = true })
         }
+    }
+
+    // Always in the box, in its own slot: the text box keeps the same width, so the text never re-wraps when
+    // the button wakes up. Grey until there is something to send, then the orange bubble.
+    private var sendButton: some View {
+        Button(action: send) {
+            Image(systemName: "arrow.up")
+                .font(.system(size: 17, weight: .bold))
+                .frame(width: BarMetrics.button, height: BarMetrics.button)
+                .foregroundStyle(canSend ? Color.white : Theme.text.opacity(0.3))
+                .background(Circle().fill(canSend ? AnyShapeStyle(Theme.accent.gradient) : AnyShapeStyle(Theme.text.opacity(0.09))))
+                .scaleEffect(canSend ? 1 : 0.9)
+                .animation(.spring(response: 0.3, dampingFraction: 0.62), value: canSend)
+        }
+        .disabled(!canSend)
+        .padding(.leading, 2)
+        .accessibilityLabel("Send")
     }
 
     private var micButton: some View {

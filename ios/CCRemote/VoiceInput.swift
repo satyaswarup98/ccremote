@@ -104,6 +104,32 @@ struct TranscriptAccumulator {
     }
 }
 
+/// Turns the microphone's raw loudness into bars that move clearly with your voice: a noise gate so a quiet
+/// room stays flat, automatic gain so a quiet talker still fills the bar, a fast rise and a slower fall.
+struct LevelMeter {
+    private var pending: Double = 0
+    private var lastTick: Double = -1
+    private var peak: Double = 0.4
+    private(set) var shown: Double = 0
+    static let interval = 0.06   // a new bar about 16 times a second
+
+    /// `raw` is 0…1 (about -55…-15 dB). Returns the new bar height (0…1) when it is time for one.
+    mutating func feed(_ raw: Double, at now: Double) -> Double? {
+        pending = max(pending, raw)
+        if lastTick < 0 { lastTick = now }
+        guard now - lastTick >= Self.interval else { return nil }
+        lastTick = now
+        let gated = max(0, (pending - 0.16) / 0.84)          // room noise → 0
+        pending = 0
+        peak = max(gated, peak * 0.985, 0.22)                  // follows your voice; never boosts silence
+        let scaled = min(1, pow(gated / peak, 0.8))
+        shown += (scaled - shown) * (scaled > shown ? 0.85 : 0.35)
+        return shown
+    }
+
+    mutating func reset() { pending = 0; lastTick = -1; peak = 0.4; shown = 0 }
+}
+
 /// Voice typing. iOS doesn't let an app press the keyboard's own dictation key, so this uses Apple's speech
 /// recognition (the engine behind dictation, on the iPhone itself when the language supports it) and shows
 /// its own live recording UI: your words appear in the message box as you speak.
@@ -118,6 +144,8 @@ final class VoiceInput {
     /// Recent loudness values (0…1), newest last, for the waveform.
     private(set) var levels: [CGFloat] = Array(repeating: 0, count: 60)
     private(set) var seconds = 0
+    /// How loud you are right now (0…1), smoothed. Drives the pulse around the stop button.
+    private(set) var level: CGFloat = 0
     /// Set when starting failed; the caller shows it and clears it.
     var error: String?
     /// The message text from before recording; the transcript is added after it.
@@ -146,6 +174,7 @@ final class VoiceInput {
     private var partStarted = Date()
     private var quickFailures = 0
     private var acc = TranscriptAccumulator()
+    private var meter = LevelMeter()
     private var ticker: Task<Void, Never>?
     private var finishTimer: Task<Void, Never>?
 
@@ -192,6 +221,8 @@ final class VoiceInput {
             seconds = 0
             quickFailures = 0
             levels = Array(repeating: 0, count: levels.count)
+            level = 0
+            meter.reset()
             beginPart()
             state = .listening
             ticker = Task { @MainActor [weak self] in
@@ -265,6 +296,7 @@ final class VoiceInput {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         state = .idle
         levels = Array(repeating: 0, count: levels.count)
+        level = 0
     }
 
     // MARK: Results
@@ -293,10 +325,12 @@ final class VoiceInput {
         onText?(transcript)
     }
 
-    private func push(_ level: CGFloat) {
+    private func push(_ raw: CGFloat) {
         guard state == .listening else { return }
+        guard let bar = meter.feed(Double(raw), at: Date().timeIntervalSinceReferenceDate) else { return }
         levels.removeFirst()
-        levels.append(level)
+        levels.append(CGFloat(bar))
+        level = CGFloat(bar)
     }
 
     // MARK: Helpers
@@ -308,7 +342,7 @@ final class VoiceInput {
         var sum: Float = 0
         for i in 0..<n { sum += channel[i] * channel[i] }
         let db = 20 * log10(max(sqrt(sum / Float(n)), 0.00001))
-        return CGFloat(max(0, min(1, (db + 50) / 40)))   // -50 dB (quiet room) … -10 dB (loud)
+        return CGFloat(max(0, min(1, (db + 55) / 40)))   // -55 dB (quiet room) … -15 dB (loud)
     }
 
     private static func makeRecognizer() -> SFSpeechRecognizer? {
@@ -349,7 +383,6 @@ struct ListeningPanel: View {
     let text: String
     let cancel: () -> Void
     let done: () -> Void
-    @State private var ripple = false
     @State private var textHeight: CGFloat = 0
 
     private var clock: String { String(format: "%d:%02d", voice.seconds / 60, voice.seconds % 60) }
@@ -389,16 +422,20 @@ struct ListeningPanel: View {
                 HStack(spacing: 8) {
                     Circle().fill(Theme.red).frame(width: 8, height: 8).modifier(Pulse(active: true))
                     Text(clock).font(.footnote.monospacedDigit()).foregroundStyle(Theme.secondary)
-                    WaveformView(levels: voice.levels).frame(height: 24)
+                    WaveformView(levels: voice.levels).frame(height: 34)
                 }
                 .frame(maxWidth: .infinity)
 
                 Button(action: done) {
                     ZStack {
-                        Circle().stroke(Theme.red.opacity(0.6), lineWidth: 2)
+                        // Glow and ring grow with your voice.
+                        Circle().fill(Theme.red.opacity(0.16 + 0.2 * voice.level))
                             .frame(width: BarMetrics.button, height: BarMetrics.button)
-                            .scaleEffect(ripple ? 1.55 : 1).opacity(ripple ? 0 : 0.9)
-                            .animation(.easeOut(duration: 1.3).repeatForever(autoreverses: false), value: ripple)
+                            .scaleEffect(1 + voice.level * 0.9)
+                            .allowsHitTesting(false)
+                        Circle().stroke(Theme.red.opacity(0.3 + 0.5 * voice.level), lineWidth: 2)
+                            .frame(width: BarMetrics.button, height: BarMetrics.button)
+                            .scaleEffect(1.12 + voice.level * 0.7)
                             .allowsHitTesting(false)
                         Image(systemName: "stop.fill")
                             .font(.system(size: 14, weight: .bold))
@@ -408,31 +445,32 @@ struct ListeningPanel: View {
                     }
                 }
                 .accessibilityLabel("Stop recording")
+                .animation(.easeOut(duration: 0.12), value: voice.level)
             }
             .padding(BarMetrics.inset)
         }
-        .onAppear { ripple = true }
     }
 }
 
-/// Bars that scroll sideways as you speak, taller when louder.
+/// Rounded bars, mirrored about the middle, that scroll sideways as you speak and swell with your voice.
 struct WaveformView: View {
     let levels: [CGFloat]
 
     var body: some View {
         GeometryReader { geo in
-            let count = max(1, Int(geo.size.width / 5))
+            let count = max(1, Int(geo.size.width / 6))
             let shown = Array(levels.suffix(count))
-            HStack(alignment: .center, spacing: 2) {
+            HStack(alignment: .center, spacing: 2.5) {
                 ForEach(Array(shown.enumerated()), id: \.offset) { i, level in
+                    let recency = Double(i) / Double(max(1, shown.count - 1))
                     Capsule()
-                        .fill(Theme.accent)
-                        .frame(width: 3, height: max(3, level * geo.size.height))
-                        .opacity(0.35 + 0.65 * Double(i) / Double(max(1, shown.count - 1)))
+                        .fill(LinearGradient(colors: [Theme.accent, Theme.accent.opacity(0.6)], startPoint: .top, endPoint: .bottom))
+                        .frame(width: 3.5, height: max(4, level * geo.size.height))
+                        .opacity(0.3 + 0.7 * recency)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .trailing)
-            .animation(.linear(duration: 0.09), value: levels)
+            .animation(.easeOut(duration: 0.1), value: levels)
         }
     }
 }
